@@ -29,7 +29,7 @@ from loam.launcher import managed_hpc_server
 
 
 async def main(config_path: str, warm_first: bool = False,
-               warm_timeout: float = 1800.0) -> None:
+               warm_timeout: float = 14400.0) -> None:
     cfg = load(config_path)
     deployment = cfg.execution.hpc
     if cfg.execution.mode != 'hpc' or deployment is None:
@@ -73,7 +73,8 @@ parser.add_argument('config')
 parser.add_argument('--warm', action='store_true',
                     help='warm the user endpoint before starting (recommended: a '
                          'cold-start 422 otherwise aborts loam startup)')
-parser.add_argument('--warm-timeout', type=float, default=1800.0)
+parser.add_argument('--warm-timeout', type=float, default=14400.0,
+                    help='total seconds to wait for the uep (default 4h)')
 args = parser.parse_args()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s')
 try:

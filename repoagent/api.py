@@ -224,7 +224,19 @@ def extract(cfg, card: dict, max_files: int = MAX_FILES) -> dict:
     }
 
 
-def refresh(cfg, keys=None, limit: int = 10, max_files: int = MAX_FILES) -> dict:
+def rate_remaining(cfg) -> int | None:
+    """GitHub core quota left, or None if it cannot be read."""
+    try:
+        import json as _json
+        raw = gh._run(cfg, ['api', 'rate_limit'], timeout=30)
+        return int(_json.loads(raw)['resources']['core']['remaining'])
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def refresh(cfg, keys=None, limit: int = 10, max_files: int = MAX_FILES,
+            force: bool = False, min_rate: int = 150,
+            progress=None) -> dict:
     """Extract and store for selected cards. Each call hits the GitHub API, so
     this is explicitly limited rather than run over the whole corpus."""
     corpus = store.read_cards(cfg)
@@ -232,11 +244,31 @@ def refresh(cfg, keys=None, limit: int = 10, max_files: int = MAX_FILES) -> dict
         want = set(keys)
         corpus = [c for c in corpus if c['key'] in want]
     else:
-        # Default to the cards that are actually emitted as skills.
+        # Any card with a sha to read from. `extract` uses pinned_sha OR
+        # head_sha, so selecting on pinned_sha alone silently skipped every card
+        # that `pin` had resolved -- pin writes head_sha, deliberately, because a
+        # pin means "claims were verified at this commit" and nothing has been.
         corpus = [c for c in corpus
-                  if c.get('platforms') or c.get('pinned_sha')]
-    done, failed = [], []
-    for card in corpus[:limit]:
+                  if c.get('pinned_sha') or c.get('head_sha')]
+    # Resumable: a card already extracted is skipped, so an interrupted bulk run
+    # (rate limit, laptop asleep) continues instead of restarting and spending
+    # the quota again on work already done.
+    if not force:
+        corpus = [c for c in corpus
+                  if not ((c.get('api') or {}).get('sha'))]
+    done, failed, skipped_rate = [], [], 0
+    checked_at = 0
+    for i, card in enumerate(corpus[:limit]):
+        # Each card costs roughly max_files + 2 calls. Stop while there is still
+        # headroom rather than dying mid-card and leaving a half-written corpus.
+        if i - checked_at >= 25 or i == 0:
+            left = rate_remaining(cfg)
+            checked_at = i
+            if left is not None and left < max(min_rate, max_files + 5):
+                skipped_rate = len(corpus[:limit]) - i
+                break
+        if progress:
+            progress(i, card)
         res = extract(cfg, card, max_files=max_files)
         if res.get('error'):
             failed.append({'key': card['key'], 'error': res['error']})
@@ -245,4 +277,9 @@ def refresh(cfg, keys=None, limit: int = 10, max_files: int = MAX_FILES) -> dict
                             'key': card['key'], 'api': res}])
         done.append({'key': card['key'], **res['counts'],
                      'cli': len(res['cli']), 'examples': len(res['examples'])})
-    return {'extracted': len(done), 'results': done, 'failed': failed}
+    out = {'extracted': len(done), 'results': done, 'failed': failed,
+           'rate_remaining': rate_remaining(cfg)}
+    if skipped_rate:
+        out['stopped_for_rate_limit'] = skipped_rate
+        out['resume'] = 'rerun the same command once the quota resets'
+    return out

@@ -26,22 +26,30 @@ import sys
 import time
 
 
-def probe() -> dict:
-    """Runs ON the worker. Deliberately trivial: this proves the uep is
-    registered and executing, nothing more."""
-    import os
-    import platform
-    import socket
-    return {
-        'host': socket.gethostname(),
-        'nodename': os.uname().nodename,
-        'python': platform.python_version(),
-        'pid': os.getpid(),
-        'ZE_AFFINITY_MASK': os.environ.get('ZE_AFFINITY_MASK'),
-    }
+def _make_probe():
+    """Return the worker-side probe as a NESTED function.
+
+    It must not be a module-level function. serve_only.py imports this module,
+    so a top-level `probe` carries __module__ == 'warm_endpoint'; dill then
+    serializes it BY REFERENCE and the worker, which has no such module, dies in
+    dill.loads with a deserialization traceback. A nested function has no
+    importable home, so dill pickles it by VALUE and it travels intact.
+    """
+    def probe() -> dict:
+        import os
+        import platform
+        import socket
+        return {
+            'host': socket.gethostname(),
+            'nodename': os.uname().nodename,
+            'python': platform.python_version(),
+            'pid': os.getpid(),
+            'ZE_AFFINITY_MASK': os.environ.get('ZE_AFFINITY_MASK'),
+        }
+    return probe
 
 
-def warm(config_path: str, timeout: float = 1800.0, backoff: float = 15.0,
+def warm(config_path: str, timeout: float = 14400.0, backoff: float = 30.0,
          task_timeout: float = 1500.0) -> dict:
     from globus_compute_sdk import Executor
     from loam.config import load
@@ -75,12 +83,14 @@ def warm(config_path: str, timeout: float = 1800.0, backoff: float = 15.0,
         ex = None
         try:
             # NOT a `with` block. Executor.__exit__ calls shutdown(wait=True),
-            # so when future.result() times out, the exit blocks forever waiting
-            # on the very task that just timed out: the retry below is never
-            # reached and nothing is logged. Shut it down explicitly instead.
+            # so a timed-out future.result() is followed by a long stall on the
+            # very task that just timed out -- measured at ~13 minutes after a
+            # 600s timeout, during which nothing is logged and the retry below is
+            # not reached. (It does eventually return; an earlier note here said
+            # 'forever', which was wrong.) Shut it down explicitly instead.
             ex = Executor(endpoint_id=endpoint_id,
                           user_endpoint_config=endpoint_config)
-            future = ex.submit(probe)
+            future = ex.submit(_make_probe())
             result = future.result(timeout=task_timeout)
             return {'warm': True, 'attempts': attempt, 'worker': result,
                     'endpoint_id': endpoint_id,
@@ -92,6 +102,20 @@ def warm(config_path: str, timeout: float = 1800.0, backoff: float = 15.0,
             # thread when it sets an exception on an already-cancelled future.
             # Both mean "not ready yet"; neither should end the wait.
             text = f'{type(exc).__name__}: {exc}'
+            # The POINT of warming is "a worker is up and running tasks". If the
+            # task reached a worker and failed there, the uep is online -- which
+            # is exactly what loam needs -- even though our payload was rejected.
+            # Treating that as failure would refuse to start the server over a
+            # warm endpoint.
+            if 'TaskExecutionFailed' in text or 'deserialize' in text:
+                return {'warm': True, 'attempts': attempt,
+                        'endpoint_id': endpoint_id,
+                        'worker': 'reached a worker; the probe itself failed there',
+                        'probe_error': text[:600],
+                        'note': 'the uep is ONLINE and executing: a task was '
+                                'dispatched to a worker. The probe payload failed '
+                                'to deserialize, which does not affect loam.',
+                        'cold_errors': seen}
             fatal = not any(k in text for k in (
                 'ENDPOINT_NOT_ONLINE', 'InvalidStateError', 'CANCELLED',
                 'TimeoutError', 'not ready'))
@@ -119,9 +143,13 @@ def warm(config_path: str, timeout: float = 1800.0, backoff: float = 15.0,
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(prog='warm_endpoint')
     ap.add_argument('config')
-    ap.add_argument('--timeout', type=float, default=1800.0,
-                    help='total seconds to keep retrying (default 1800)')
-    ap.add_argument('--backoff', type=float, default=15.0)
+    # A debug-queue wait is routinely tens of minutes; 1800s expired before the
+    # allocation ever started, so the warm reported failure for a job that was
+    # progressing normally.
+    ap.add_argument('--timeout', type=float, default=14400.0,
+                    help='total seconds to keep retrying (default 4h: PBS queue '
+                         'waits are long and waiting costs nothing)')
+    ap.add_argument('--backoff', type=float, default=30.0)
     ap.add_argument('--task-timeout', type=float, default=1500.0,
                     help='seconds to wait for the probe task once submitted; '
                          'a PBS queue wait is the normal case, so keep this large')

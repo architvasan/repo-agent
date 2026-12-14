@@ -291,7 +291,7 @@ def cmd_api(cfg, a):
             return _out({'error': 'give a card key with --show'})
         return _out(card.get('api') or {'error': 'not extracted yet'})
     return _out(api_mod.refresh(cfg, keys=a.keys or None, limit=a.limit,
-                                max_files=a.max_files))
+                                max_files=a.max_files, force=a.force))
 
 
 def cmd_subjects(cfg, a):
@@ -524,6 +524,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--max-files', type=int, default=8,
                    help='source files to read per card')
     s.add_argument('--show', action='store_true', help='print what is stored')
+    s.add_argument('--force', action='store_true',
+                   help='re-extract cards that already have an API surface')
     s.set_defaults(fn=cmd_api)
 
     s = sub.add_parser('subjects', help='library shelves; classify cards into them')
