@@ -29,7 +29,7 @@ from loam.launcher import managed_hpc_server
 
 
 async def main(config_path: str, warm_first: bool = False,
-               warm_timeout: float = 14400.0) -> None:
+               warm_timeout: float = 14400.0, fresh_campaign: bool = True) -> None:
     cfg = load(config_path)
     deployment = cfg.execution.hpc
     if cfg.execution.mode != 'hpc' or deployment is None:
@@ -42,6 +42,31 @@ async def main(config_path: str, warm_first: bool = False,
     print(f'  base_dir: {deployment.base_dir}')
     print(f'  min rows: HPC_MIN_BATCH_ROWS='
           f'{os.environ.get("HPC_MIN_BATCH_ROWS", "(unset -> floor is 32)")}')
+    if fresh_campaign and cfg.execution.hpc is not None:
+        # A UNIQUE campaign_id per launch, because stale agents outlive the
+        # server that made them. CampaignPool.ensure() discovers every HpcAgent
+        # on the Academy exchange, filtered only by campaign_id, and its break
+        # check sits AFTER the append:
+        #     if id not in seen: survivors.append(item)
+        #     if len(survivors) >= self.want: break
+        # so with want=1 and one healthy agent already held, it appends a
+        # discovered agent before checking and ends up with 2 for want=1. On a
+        # 1-tile allocation both carry the same device pin, and ensure() dies on
+        # "agent device pins are not unique". Reusing a campaign_id across
+        # restarts guarantees there are stale agents to find; a fresh one means
+        # discover() matches none of them. The off-by-one is loam's, not ours --
+        # this only avoids the condition that triggers it.
+        import datetime
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+        base = cfg.execution.hpc.campaign_id
+        try:
+            cfg.execution.hpc.campaign_id = f'{base}-{stamp}'
+            print(f'  campaign_id: {cfg.execution.hpc.campaign_id} '
+                  '(fresh, so no stale agent is adopted)', flush=True)
+        except Exception as e:                                  # noqa: BLE001
+            print(f'  could not set a fresh campaign_id ({e}); '
+                  'stale agents may be adopted', flush=True)
+
     if warm_first:
         # A cold uep's 422 kills loam's startup outright: the SDK's submit thread
         # raises, Academy re-raises, managed_hpc_server aborts. So absorb the cold
@@ -73,12 +98,16 @@ parser.add_argument('config')
 parser.add_argument('--warm', action='store_true',
                     help='warm the user endpoint before starting (recommended: a '
                          'cold-start 422 otherwise aborts loam startup)')
+parser.add_argument('--same-campaign', action='store_true',
+                    help='reuse the config campaign_id verbatim (risks adopting '
+                         'stale agents from a previous launch)')
 parser.add_argument('--warm-timeout', type=float, default=14400.0,
                     help='total seconds to wait for the uep (default 4h)')
 args = parser.parse_args()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s')
 try:
     asyncio.run(main(args.config, warm_first=args.warm,
-                 warm_timeout=args.warm_timeout))
+                 warm_timeout=args.warm_timeout,
+                 fresh_campaign=not args.same_campaign))
 except KeyboardInterrupt:
     print('\ninterrupted; allocation released.')
