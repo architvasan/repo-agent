@@ -98,9 +98,21 @@ def survey(cfg, scan_ports: bool = False, deploy_dir=None) -> dict:
             row['up'] = row['probe']['reachable']
             act = (row['probe'].get('active') or {})
             if act:
-                drift = {k: {'defined': d.get(k), 'active': act.get(k)}
-                         for k in ('account', 'queue', 'walltime', 'nodes', nodes)
-                         if k in act and str(act.get(k)) != str(d.get(k))}
+                # Only compare fields the YAML actually declares at this level
+                # and the server actually reports. `nodes` is None in direct
+                # mode (it is a cluster-only concept) and `pool_size` is nested
+                # in the YAML, so a naive comparison reported an allocation
+                # mismatch for a server that matched perfectly -- the same
+                # crying-wolf the `local` recipes needed fixing for.
+                drift = {}
+                for k in ('account', 'queue', 'walltime', 'nodes', 'pool_size'):
+                    if k not in act:
+                        continue
+                    want, have = d.get(k), act.get(k)
+                    if want is None or have is None:
+                        continue          # not declared here, or not applicable
+                    if str(want) != str(have):
+                        drift[k] = {'defined': want, 'active': have}
                 if drift:
                     row['drift'] = drift
                     row['note'] = ('the running server was started with a '
