@@ -44,6 +44,7 @@ a{color:#58a6ff}button{background:#21262d;border:1px solid #30363d;color:#e6edf3
 </style></head><body>
 <header><h1>RepoAgent</h1>
 <span class="tab on" data-v="library">Library</span>
+<span class="tab" data-v="apis">APIs</span>
 <span class="tab" data-v="usage">Usage log</span>
 <span class="tab" data-v="drift">Drift board</span>
 <span class="tab" data-v="pins">Pins</span>
@@ -67,6 +68,8 @@ function pills(c){let p=[];
  if(c.pinned_sha)p.push('<span class="pill ok">pinned sha</span>');
  else if(!c.unresolved)p.push('<span class="pill warn">unverified</span>');
  if(c.has_local)p.push('<span class="pill">local</span>');
+ if(c.api_calls)p.push('<span class="pill ok">'+c.api_calls+' callables</span>');
+ else if(c.api_read)p.push('<span class="pill">no public API found</span>');
  if(c.subject_confidence==='weak')p.push('<span class="pill warn" title="'+
    esc(c.subject_why||'')+'">shelf: 1 term only</span>');
  if(c.subject_source==='manual')p.push('<span class="pill pin">shelf set by you</span>');
@@ -93,6 +96,23 @@ function render(){const m=document.getElementById('main');
   m.innerHTML='<div class="muted">'+D.stats.total+' cards · '+D.stats.pinned+
    ' pinned · '+D.stats.drifted+' drifted · '+(D.stats.with_local||0)+
    ' with a local checkout</div>'+shelves(l);}
+ else if(V==='apis'){
+  m.innerHTML='<div class="muted">Loading…</div>';
+  fetch('/api/apis').then(r=>r.json()).then(d=>{
+   const q=(document.getElementById('q').value||'').toLowerCase();
+   const rows=d.rows.filter(r=>!q||(r.name||'').toLowerCase().includes(q)||
+                               (r.subject||'').toLowerCase().includes(q));
+   m.innerHTML='<div class="muted">'+d.extracted+' of '+d.total_cards+
+    ' cards have had their source read; '+d.with_callables+
+    ' expose a public API. Signatures come from the commit named, and say nothing '+
+    'about whether the install recipe runs anywhere. Click a row for the full surface.</div>'+
+    '<table><tr><th>package</th><th>shelf</th><th>callables</th><th>CLI</th>'+
+    '<th>examples</th><th>read at</th></tr>'+
+    rows.map(r=>'<tr><td><a href="#" onclick="open_(\''+r.key+'\');return false">'+
+      esc(r.name||r.key)+'</a></td><td class="muted">'+esc(r.subject||'')+
+      '</td><td>'+r.callables+'</td><td>'+r.cli+'</td><td>'+r.examples+
+      '</td><td class="muted"><code>'+esc(r.sha)+'</code></td></tr>').join('')+
+    '</table>';});}
  else if(V==='usage'){m.innerHTML='<table><tr><th>when</th><th>agent</th><th>task</th><th>served</th><th>sha</th><th>warnings at serve</th></tr>'+
   D.usage.map(u=>'<tr><td class="muted">'+esc((u.at||'').replace('T',' ').slice(0,19))+'</td><td>'+esc(u.agent)+
   '</td><td>'+esc(u.task)+'</td><td>'+esc(u.origin||(u.served?'':'MISS'))+'</td><td class="muted">'+
@@ -177,8 +197,36 @@ function open_(k){fetch('/api/card?key='+encodeURIComponent(k)).then(r=>r.json()
   '<p><button onclick="document.getElementById(\'sk\').style.display=\'block\'">Show emitted SKILL.md</button> '+
   '<button onclick="close_()">Close</button></p>'+
   '<pre id="sk" style="display:none">'+esc(d.skill)+'</pre>'+
+  api_html(c)+
   '<h3>Card</h3><pre>'+esc(JSON.stringify(c,null,1))+'</pre>';
  document.getElementById('modal').style.display='block';});}
+function api_html(c){
+ const a=c.api||{};
+ if(a.error)return '<h3>What you can call</h3><p class="muted">Not extracted: '+esc(a.error)+'</p>';
+ if(!a.sha)return '<h3>What you can call</h3><p class="muted">Not extracted yet. '+
+   'Run <code>python3 -m repoagent api '+esc(c.key)+'</code> to read the real '+
+   'signatures from the pinned commit.</p>';
+ let h='<h3>What you can call</h3><p class="muted">Read from source at <code>'+
+   esc((a.sha||'').slice(0,12))+'</code>'+(a.package_root?' · package <code>'+esc(a.package_root)+'</code>':'')+
+   ' · this says nothing about whether the install recipe works on any machine.</p>';
+ if((a.cli||[]).length){h+='<p><b>Command line</b></p><ul>'+
+   a.cli.map(x=>'<li><code>'+esc(x)+'</code></li>').join('')+'</ul>';}
+ (a.modules||[]).forEach(m=>{
+   const fs=m.functions||[],cs=m.classes||[];
+   if(!fs.length&&!cs.length)return;
+   h+='<p><b><code>'+esc((m.path||'').replace(/\//g,'.').replace(/\.py$/,''))+'</code></b></p><ul>';
+   fs.forEach(f=>{h+='<li><code>'+esc(f.signature)+'</code>'+
+     (f.doc?'<br><span class="muted">'+esc(f.doc)+'</span>':'')+'</li>';});
+   cs.forEach(k=>{h+='<li>class <code>'+esc(k.name)+'</code>'+
+     (k.doc?' <span class="muted">'+esc(k.doc)+'</span>':'')+
+     ((k.methods||[]).length?'<ul>'+k.methods.map(me=>'<li><code>'+esc(me)+'</code></li>').join('')+'</ul>':'')+'</li>';});
+   h+='</ul>';});
+ if((a.examples||[]).length){h+='<p><b>Usage, from the project\'s own README</b></p>'+
+   a.examples.map(e=>'<pre>'+esc(e)+'</pre>').join('');}
+ if(!(a.cli||[]).length&&!(a.modules||[]).length)
+   h+='<p class="muted">A commit was read but no public Python surface was found '+
+      '(not a Python package, or its entry points sit deeper than the files read).</p>';
+ return h;}
 function post_(path,body,then){fetch(path,{method:'POST',
   headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
  .then(r=>r.json()).then(d=>{
@@ -254,6 +302,10 @@ def _summary(c: dict) -> dict:
         'subject_confidence': c.get('subject_confidence'),
         'subject_why': c.get('subject_why'),
         'subject_source': c.get('subject_source'),
+        'api_read': bool((c.get('api') or {}).get('sha')),
+        'api_calls': (((c.get('api') or {}).get('counts') or {}).get('functions', 0)
+                      + ((c.get('api') or {}).get('counts') or {}).get('classes', 0)
+                      + len((c.get('api') or {}).get('cli') or [])),
         'drifted': bool(c.get('drifted')), 'archived': bool(c.get('archived')),
         'unresolved': bool(c.get('unresolved')), 'pinned_sha': c.get('pinned_sha'),
         'has_local': bool(local.get('canonical_path')), 'checkout_class': kls,
@@ -376,6 +428,26 @@ def make_handler(cfg):
                     'warnings': cards.serve_warnings(c, cfg.get('drift_ttl_days', 7)),
                     'skill': emit.render(c, cfg),
                 }, default=str).encode(), 'application/json')
+            if u.path == '/api/apis':
+                corpus = store.read_cards(cfg)
+                rows = []
+                for c in corpus:
+                    a = c.get('api') or {}
+                    if not a.get('sha'):
+                        continue
+                    n = ((a.get('counts') or {}).get('functions', 0)
+                         + (a.get('counts') or {}).get('classes', 0))
+                    rows.append({'key': c['key'], 'name': c.get('name'),
+                                 'subject': c.get('subject'),
+                                 'callables': n, 'cli': len(a.get('cli') or []),
+                                 'examples': len(a.get('examples') or []),
+                                 'sha': (a.get('sha') or '')[:12]})
+                rows.sort(key=lambda r: -(r['callables'] + r['cli']))
+                return self._send(json.dumps(
+                    {'extracted': len(rows),
+                     'total_cards': len(corpus),
+                     'with_callables': len([r for r in rows if r['callables'] or r['cli']]),
+                     'rows': rows}, default=str).encode(), 'application/json')
             if u.path == '/api/subjects':
                 sh = subjects_mod.shelves(cfg)
                 return self._send(json.dumps(
