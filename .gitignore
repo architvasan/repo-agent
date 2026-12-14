@@ -26,3 +26,4 @@ RepoLibrary/
 __pycache__/
 *.py[cod]
 .DS_Store
+campaigns.json

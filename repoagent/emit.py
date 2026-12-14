@@ -303,6 +303,15 @@ def body(card: dict, cfg=None) -> str:
             if p.get('env'):
                 out.append('```bash\n' + '\n'.join(
                     f'export {k}={v}' for k, v in p['env'].items()) + '\n```\n')
+            if p.get('blocked'):
+                # Before the commands, not after: an agent that reads top-down
+                # must learn the recipe is known-broken BEFORE it starts copying
+                # steps out of the code block below.
+                out.append('> **DOES NOT INSTALL ON THIS MACHINE.** '
+                           + p['blocked'].strip().replace('\n', '\n> ')
+                           + '\n>\n> The commands below are kept so the failure is '
+                             'reproducible and so any later fix starts from them. Do not '
+                             'spend a queue slot on them expecting them to work.\n')
             if p.get('install'):
                 out.append('```bash\n' + '\n'.join(p['install']) + '\n```\n')
             if p.get('notes'):

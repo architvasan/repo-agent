@@ -1,0 +1,14 @@
+{
+  "example-campaign": {
+    "description": "Rename this. Tools a campaign may use; verified-only by default.",
+    "destination": "~/path/to/campaign/skills",
+    "members": [
+      "git:github.com/owner/repo"
+    ],
+    "subjects": [
+      "structure_prediction"
+    ],
+    "require_verified": true,
+    "created": "YYYY-MM-DD"
+  }
+}

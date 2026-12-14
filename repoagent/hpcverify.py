@@ -39,6 +39,28 @@ NOT_A_MODULE = {'tests', 'test', 'docs', 'doc', 'examples', 'example', 'scripts'
 PROBE_TEMPLATE = '''"""RepoAgent tier-1 probe for {card_key}. Generated; do not edit."""
 import importlib, json, os, socket, sys
 
+# Put the frameworks lib directory ahead of /usr/lib64 before anything imports
+# ssl. loam's register_tool takes no env, and the environment it runs a tool in
+# lacks the module-set LD_LIBRARY_PATH, so the loader pairs the SYSTEM
+# /usr/lib64/libssl.so.3 with the FRAMEWORKS libcrypto.so.3 and every import
+# that touches ssl dies with:
+#   version `OPENSSL_3.0.1\' not found (required by /usr/lib64/libssl.so.3)
+# That reads as "this package is broken on Aurora" when the same import works
+# perfectly from the same venv with the module environment loaded -- it hit 13
+# unrelated packages in one sweep. LD_LIBRARY_PATH is read by the dynamic loader
+# at process start, so it cannot be fixed in-process: re-exec once with it set.
+# The value is the LD_LIBRARY_PATH the loam AGENT runs with -- read from the node
+# at verify time, because that is the environment where these imports provably
+# work. Prepending sys.base_prefix/lib alone was NOT enough: something still
+# pulled the system libssl. base_prefix/lib remains only as a fallback.
+if not os.environ.get("_REPOAGENT_LDFIX"):
+    _want = {ld_path!r} or os.path.join(sys.base_prefix, "lib")
+    if _want and _want != os.environ.get("LD_LIBRARY_PATH"):
+        _env = dict(os.environ)
+        _env["_REPOAGENT_LDFIX"] = "1"
+        _env["LD_LIBRARY_PATH"] = _want
+        os.execve(sys.executable, [sys.executable] + sys.argv, _env)
+
 row = json.load(open(sys.argv[1]))
 out = {{"label": row.get("label"), "card": {card_key!r}, "sha": {sha!r},
        "host": socket.gethostname(), "python": sys.version.split()[0],
@@ -90,35 +112,110 @@ def tool_name(card: dict) -> str:
 
 def guess_modules(card: dict) -> list[str]:
     """Importable module name from the card. chai-lab -> chai_lab,
-    boltz-pvc -> boltz, chroma_pvc -> chroma."""
+    boltz-pvc -> boltz, chroma_pvc -> chroma.
+
+    `api.package_root` comes FIRST when it is a usable identifier: it was read
+    out of the repo tree at the pinned sha, so it is evidence, while the name is
+    a guess. The distinction decides whether a probe failure means "this package
+    is broken here" or "I guessed the wrong import name", and at corpus scale
+    the second would quietly become most of the failures.
+    """
     n = (card.get('name') or '').lower()
     n = re.sub(r'[-_](pvc|xpu)$', '', n)
     cand = {n.replace('-', '_')}
+    ordered = []
+    root = ((card.get('api') or {}).get('package_root') or '').split('/')[-1]
+    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', root) and root.lower() not in NOT_A_MODULE:
+        ordered.append(root)
+        cand.discard(root)
     for ep in (card.get('entry_points') or []):
         e = ep.lower().replace('-', '_')
         if re.fullmatch(r'[a-z][a-z0-9_]*', e) and e not in NOT_A_MODULE:
             cand.add(e)
-    return sorted(c for c in cand
-                  if c and len(c) > 2 and c not in NOT_A_MODULE)[:4]
+    rest = sorted(c for c in cand
+                  if c and len(c) > 2 and c not in NOT_A_MODULE)
+    # entry_points above can re-add a name already in `ordered`, so dedupe
+    # while keeping package_root first.
+    seen, final = set(), []
+    for m in ordered + rest:
+        if m not in seen:
+            seen.add(m)
+            final.append(m)
+    return final[:4]
 
 
-def venv_root(entry: dict) -> str | None:
-    """The venv ROOT from the literal recipe. loam's _python() joins bin/python
-    onto it, so handing it `.../bin/python` breaks every row."""
-    for line in (entry.get('install_literal') or []):
-        m = re.search(r'python -m venv[^\n]*?\s(/\S+)', line)
-        if m:
-            return m.group(1).rstrip('/')
-    for line in (entry.get('install_literal') or []):
-        m = re.search(r'source\s+(/\S+?)/bin/activate', line)
-        if m:
-            return m.group(1)
-    return None
+def _agent_ld_path(ctx: dict) -> str:
+    """LD_LIBRARY_PATH as the loam agent sees it, read once per run and cached.
+
+    register_tool accepts no environment, and the env it runs a tool in lacks the
+    module-set library path, so ssl-touching imports fail there while succeeding
+    from the same venv in the agent's own environment. Reading the live value
+    beats hardcoding 27 module paths that change with every frameworks release.
+    """
+    if '_ld_path' in ctx:
+        return ctx['_ld_path']
+    val = ''
+    try:
+        out = ctx['client'].call(
+            'run_code',
+            {'code': 'import os; print(os.environ.get("LD_LIBRARY_PATH",""))'}) or {}
+        val = (out.get('stdout') or '').strip()
+    except Exception:
+        val = ''          # fall back to base_prefix/lib inside the probe
+    ctx['_ld_path'] = val
+    return val
+
+
+def venv_root(entry: dict, software_root: str | None = None) -> str | None:
+    """The venv ROOT from the recipe. loam's _python() joins bin/python onto it,
+    so handing it `.../bin/python` breaks every row.
+
+    Reads the literal recipe first, then the PORTABLE one with
+    ${REPOAGENT_SOFTWARE_ROOT} expanded. Literal-only was silently wrong for
+    generated recipes, which have no literal form: this returned None, the probe
+    ran against the system python instead of the venv, and the import failed --
+    reported as "the package does not work here" when the package had installed
+    fine. A wrong answer about WHY something failed is worse than no answer, so
+    both forms are consulted.
+    """
+    def scan(lines):
+        for line in lines:
+            m = re.search(r'python -m venv[^\n]*?\s(\S+)$', line.strip())
+            if m:
+                return m.group(1).rstrip('/')
+        for line in lines:
+            m = re.search(r'source\s+(\S+?)/bin/activate', line)
+            if m:
+                return m.group(1)
+        return None
+
+    found = scan(entry.get('install_literal') or [])
+    if found and found.startswith('/'):
+        return found
+    portable = scan(entry.get('install') or [])
+    if portable and software_root:
+        portable = portable.replace('${REPOAGENT_SOFTWARE_ROOT}', software_root.rstrip('/'))
+    if portable and portable.startswith('/'):
+        return portable
+    return found if (found or '').startswith('/') else None
 
 
 def probe_path(cfg, card: dict) -> str:
+    """Absolute, always.
+
+    A relative path here reaches the worker as `repoagent_probes/<name>.py`, and
+    the two tools that touch it do not agree on a working directory:
+    `write_files` happily creates it under whatever cwd the agent has, then
+    `register_tool` resolves the same string somewhere else and dies with
+    "FileNotFoundError: [Errno 2] No such file or directory: 'repoagent_probes'".
+    That cost a verify on a live allocation while the install -- which only uses
+    write_files -- had looked fine.
+
+    hpc_base_dir wins when set; otherwise software_root, which is where this
+    deployment is required to keep everything it writes.
+    """
     sub = cfg.get('probe_subdir') or 'repoagent_probes'
-    base = (cfg.get('hpc_base_dir') or '').rstrip('/')
+    base = (cfg.get('hpc_base_dir') or cfg.get('software_root') or '').rstrip('/')
     rel = f'{sub}/{tool_name(card)}.py'
     return f'{base}/{rel}' if base else rel
 
@@ -171,7 +268,8 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
     entry = (card.get('platforms') or {}).get(machine) or {}
     mods = modules or guess_modules(card)
     sha = card.get('pinned_sha') or card.get('head_sha')
-    script = PROBE_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods)
+    script = PROBE_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods,
+                                   ld_path=_agent_ld_path(ctx))
     path = probe_path(cfg, card)
     name = tool_name(card)
 
@@ -186,7 +284,7 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
         'call': 'json',
         'expects': ['probe.json'],
     }
-    vp = venv_root(entry)
+    vp = venv_root(entry, str(cfg.get('software_root') or '') or None)
     if vp:
         args['venv_path'] = vp          # venv ROOT, never .../bin/python
     reg = c.call('register_tool', args) or {}
@@ -431,7 +529,7 @@ def batch_probe(cfg, key: str, machine: str = 'aurora', rows: int = 5,
     mods = guess_modules(card)
     sha = card.get('pinned_sha') or card.get('head_sha')
     name = tool_name(card)
-    vp = venv_root(entry)
+    vp = venv_root(entry, str(cfg.get('software_root') or '') or None)
 
     # (Re)register with the tile-touching row script, so the batch runs a body
     # that actually allocates on xpu:0 rather than only importing.

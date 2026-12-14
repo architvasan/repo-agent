@@ -12,7 +12,7 @@ import pathlib
 import sys
 from pathlib import Path
 
-from . import api as api_mod, cards, install as install_mod, servers as servers_mod, \
+from . import api as api_mod, campaigns as campaigns_mod, cards, install as install_mod, servers as servers_mod, \
     subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
 from . import sources
 
@@ -294,6 +294,37 @@ def cmd_api(cfg, a):
                                 max_files=a.max_files, force=a.force))
 
 
+
+def cmd_campaign(cfg, a):
+    """Campaign-scoped skills: name the tools, export only those."""
+    if a.new:
+        if not a.destination:
+            raise SystemExit('--destination is required with --new')
+        return _out(campaigns_mod.add(
+            cfg, a.new, destination=a.destination, description=a.description or '',
+            members=[x.strip() for x in (a.members or '').split(',') if x.strip()],
+            subjects=[x.strip() for x in (a.subjects or '').split(',') if x.strip()],
+            require_verified=not a.allow_unverified))
+    if a.name and a.emit:
+        return _out(campaigns_mod.emit_campaign(
+            cfg, a.name, allow_unverified=a.allow_unverified, dry_run=a.dry_run))
+    if a.name:
+        r = campaigns_mod.resolve(cfg, a.name)
+        return _out({'campaign': a.name, 'config': r['config'],
+                     'verified': [c['key'] for c in r['verified']],
+                     'unverified': [c['key'] for c in r['unverified']],
+                     'missing_keys': r['missing_keys'],
+                     'note': 'emit sends verified tools only unless --allow-unverified'})
+    data = campaigns_mod.load(cfg)
+    return _out({'file': str(campaigns_mod._path(cfg)),
+                 'campaigns': {k: {'description': v.get('description', ''),
+                                   'destination': v.get('destination'),
+                                   'members': len(v.get('members') or []),
+                                   'subjects': v.get('subjects') or [],
+                                   'require_verified': v.get('require_verified', True)}
+                               for k, v in data.items()}})
+
+
 def cmd_subjects(cfg, a):
     if a.new:
         return _out(subjects_mod.add_subject(
@@ -527,6 +558,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--force', action='store_true',
                    help='re-extract cards that already have an API surface')
     s.set_defaults(fn=cmd_api)
+
+    s = sub.add_parser('campaign',
+                       help='campaign-scoped skills: pick tools, export them to one place')
+    s.add_argument('name', nargs='?', help='campaign to show or emit')
+    s.add_argument('--emit', action='store_true', help='write the skills + manifest')
+    s.add_argument('--dry-run', action='store_true')
+    s.add_argument('--allow-unverified', action='store_true',
+                   help='also send tools no run has proven (the skill says so)')
+    s.add_argument('--new', metavar='NAME', help='define a campaign')
+    s.add_argument('--destination', help='where its skills are written')
+    s.add_argument('--description')
+    s.add_argument('--members', help='comma-separated card keys')
+    s.add_argument('--subjects', help='comma-separated shelves to include wholesale')
+    s.set_defaults(fn=cmd_campaign)
 
     s = sub.add_parser('subjects', help='library shelves; classify cards into them')
     s.add_argument('keys', nargs='*', help='limit --classify to these cards')

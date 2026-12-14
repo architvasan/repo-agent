@@ -85,6 +85,7 @@ def platform_entry(**kw) -> dict:
         'install': [],           # PORTABLE form: ${VARS}, emitted into skill bodies
         'install_literal': [],   # the form actually proven, with real paths
         'verified_on': None,     # structured; only a real run may write it
+        'blocked': '',           # known-broken here, and why; rendered BEFORE the recipe
         'notes': '',
         'source': None,          # where the recipe was harvested from
     }

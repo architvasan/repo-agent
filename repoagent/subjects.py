@@ -66,6 +66,31 @@ def add_subject(cfg, key: str, label: str | None = None,
             'next': 'repoagent subjects --classify   # to place cards into it'}
 
 
+def _api_text(card: dict) -> str:
+    """Module paths, callable names and docstrings read from the repo itself.
+
+    278 cards carry little more than a name, which is why most of the corpus
+    landed in `unsorted`. The extracted API is far better evidence: a package
+    whose modules are `docking/`, `md/`, `topology.py` and whose functions say
+    "minimize the solvated system" is a simulation tool no matter what it is
+    called. Capped per field so one large package cannot dominate the text.
+    """
+    api = card.get('api') or {}
+    if not api:
+        return ''
+    bits = [api.get('package_root') or '', ' '.join(api.get('cli') or [])]
+    for m in (api.get('modules') or [])[:12]:
+        bits.append(m.get('path') or '')
+        for fn in (m.get('functions') or [])[:8]:
+            bits.append(fn.get('signature') or '')
+            bits.append((fn.get('doc') or '')[:120])
+        for cl in (m.get('classes') or [])[:8]:
+            bits.append(cl.get('signature') or cl.get('name') or '')
+            bits.append((cl.get('doc') or '')[:120])
+    bits.extend((api.get('examples') or [])[:6])
+    return ' '.join(b for b in bits if b)
+
+
 def _haystack(card: dict) -> str:
     d = card.get('docs') or {}
     return ' '.join([
@@ -73,6 +98,7 @@ def _haystack(card: dict) -> str:
         card.get('capability') or '', ' '.join(card.get('aliases') or []),
         ' '.join(card.get('task_phrasings') or []),
         (d.get('digest') or d.get('readme') or '')[:2000],
+        _api_text(card)[:3000],
     ]).lower()
 
 
