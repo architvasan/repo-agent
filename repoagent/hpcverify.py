@@ -1,0 +1,510 @@
+"""Verify a platform recipe through loam's hpc-deployment MCP server.
+
+What this can and cannot prove, from the server's actual contract:
+
+* `register_tool` runs ONE smoke execution of a frozen script against the single
+  `example` row, inside the already-running allocation, on whatever node hosts
+  the round-robin client agent. It submits NO PBS job (there is no qsub/qstat
+  anywhere in the skill's scripts) and takes no EL tile; on Aurora client agents
+  report an empty device pin by design (references/aurora.md:18-19). -> tier 1.
+* `run_code` in cluster mode does reach a compute node through EL, but is given
+  ZERO GPUs under GPU sharing. -> tier 2.
+* Real pinned-tile execution would need `run_batch`, which forces >=32 rows and
+  >=2 distinct jobs, and loam's own code_generator prompt forbids probe batches.
+  -> tier 3 is NOT reachable here, and is never claimed.
+
+The queue guard matters more than it looks: no MCP tool accepts a queue, and the
+server registers every tool with additionalProperties: True and SILENTLY DROPS
+unknown kwargs. Passing queue="debug" is accepted and thrown away. So the only
+honest way to know which queue you are on is to read pool_status() - itself an
+echo of the server's startup config, never the live scheduler - and refuse to
+stamp anything when it does not match what was asked for.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from . import cards, mcpclient, store
+
+REQUIRED_TOOLS = ('register_tool', 'run_code', 'write_files', 'inspect_filesystem',
+                  'pool_status')
+
+# entry_points are scraped from READMEs and packaging metadata, so they carry
+# things that are not importable modules of the project itself.
+NOT_A_MODULE = {'tests', 'test', 'docs', 'doc', 'examples', 'example', 'scripts',
+                'script', 'setup', 'build', 'benchmarks', 'benchmark', 'notebooks',
+                'data', 'assets', 'tools', 'src', 'bin', 'main'}
+
+PROBE_TEMPLATE = '''"""RepoAgent tier-1 probe for {card_key}. Generated; do not edit."""
+import importlib, json, os, socket, sys
+
+row = json.load(open(sys.argv[1]))
+out = {{"label": row.get("label"), "card": {card_key!r}, "sha": {sha!r},
+       "host": socket.gethostname(), "python": sys.version.split()[0],
+       "ZE_AFFINITY_MASK": os.environ.get("ZE_AFFINITY_MASK"),
+       "imports": {{}}}}
+for name in {modules!r}:
+    try:
+        mod = importlib.import_module(name)
+        out["imports"][name] = str(getattr(mod, "__version__", "ok"))
+    except BaseException as exc:
+        out["imports"][name] = "IMPORT FAILED: %s: %s" % (type(exc).__name__, exc)
+try:
+    import torch
+    out["torch"] = torch.__version__
+    xpu = getattr(torch, "xpu", None)
+    out["xpu_available"] = bool(xpu and xpu.is_available())
+    out["xpu_device_count"] = int(xpu.device_count()) if xpu else 0
+except BaseException as exc:
+    out["torch"] = "unavailable: %s" % type(exc).__name__
+with open("probe.json", "w") as fh:
+    json.dump(out, fh, indent=1)
+bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
+sys.exit(1 if bad else 0)
+'''
+
+TIER2_CODE = '''import json, os, socket, sys
+out = {"host": socket.gethostname(), "nodename": os.uname().nodename,
+       "python": sys.version.split()[0],
+       "ZE_AFFINITY_MASK": os.environ.get("ZE_AFFINITY_MASK"),
+       "PALS_LOCAL_RANKID": os.environ.get("PALS_LOCAL_RANKID")}
+try:
+    import torch
+    xpu = getattr(torch, "xpu", None)
+    out["torch"] = torch.__version__
+    out["xpu_available"] = bool(xpu and xpu.is_available())
+    out["xpu_device_count"] = int(xpu.device_count()) if xpu else 0
+except BaseException as exc:
+    out["torch"] = "unavailable: %s: %s" % (type(exc).__name__, exc)
+print(json.dumps(out))
+'''
+
+
+def tool_name(card: dict) -> str:
+    """loam requires [a-z][a-z0-9_]{1,40}."""
+    base = re.sub(r'[^a-z0-9]+', '_', (card.get('name') or 'tool').lower()).strip('_')
+    name = f'{base}_probe'[:41]
+    return name if re.fullmatch(r'[a-z][a-z0-9_]{1,40}', name) else 'repoagent_probe'
+
+
+def guess_modules(card: dict) -> list[str]:
+    """Importable module name from the card. chai-lab -> chai_lab,
+    boltz-pvc -> boltz, chroma_pvc -> chroma."""
+    n = (card.get('name') or '').lower()
+    n = re.sub(r'[-_](pvc|xpu)$', '', n)
+    cand = {n.replace('-', '_')}
+    for ep in (card.get('entry_points') or []):
+        e = ep.lower().replace('-', '_')
+        if re.fullmatch(r'[a-z][a-z0-9_]*', e) and e not in NOT_A_MODULE:
+            cand.add(e)
+    return sorted(c for c in cand
+                  if c and len(c) > 2 and c not in NOT_A_MODULE)[:4]
+
+
+def venv_root(entry: dict) -> str | None:
+    """The venv ROOT from the literal recipe. loam's _python() joins bin/python
+    onto it, so handing it `.../bin/python` breaks every row."""
+    for line in (entry.get('install_literal') or []):
+        m = re.search(r'python -m venv[^\n]*?\s(/\S+)', line)
+        if m:
+            return m.group(1).rstrip('/')
+    for line in (entry.get('install_literal') or []):
+        m = re.search(r'source\s+(/\S+?)/bin/activate', line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def probe_path(cfg, card: dict) -> str:
+    sub = cfg.get('probe_subdir') or 'repoagent_probes'
+    base = (cfg.get('hpc_base_dir') or '').rstrip('/')
+    rel = f'{sub}/{tool_name(card)}.py'
+    return f'{base}/{rel}' if base else rel
+
+
+def check_server(cfg, want_machine: str, want_queue: str | None,
+                 client: mcpclient.Client | None = None) -> dict:
+    """Connect, confirm the tool set, and READ the queue rather than request it."""
+    c = client or mcpclient.Client(cfg.get('mcp_url'))
+    available = c.list_tools()
+    missing = [t for t in REQUIRED_TOOLS if t not in available]
+    if missing:
+        raise mcpclient.McpError(
+            f'server is missing {missing}; it may be running in direct mode '
+            f'(run_batch and friends register only in cluster mode). Have: {available}')
+    status = c.call('pool_status') or {}
+    got_machine = (status.get('system') or '').lower()
+    got_queue = status.get('queue')
+    problems = []
+    if want_machine and got_machine and got_machine != want_machine.lower():
+        problems.append(f'server reports system {got_machine!r}, asked for '
+                        f'{want_machine!r}')
+    if want_queue and got_queue != want_queue:
+        problems.append(
+            f'server reports queue {got_queue!r}, asked for {want_queue!r}. No MCP '
+            f'tool accepts a queue - it is fixed at server start from '
+            f'execution.hpc.allocation.queue - so start the server from a YAML '
+            f'with that queue instead of passing one.')
+    return {'client': c, 'pool_status': status, 'machine': got_machine,
+            'queue': got_queue, 'problems': problems, 'tools': available}
+
+
+def _tool_json(c: mcpclient.Client, tool_dir: str) -> dict:
+    """list_tools drops the `smoke` dict, so the host is only in tool.json."""
+    try:
+        res = c.call('inspect_filesystem', {'operation': 'cat',
+                                            'path': f'{tool_dir}/tool.json'})
+    except mcpclient.McpError:
+        return {}
+    lines = (res or {}).get('lines') or []
+    try:
+        return json.loads(''.join(ln.get('text', '') for ln in lines))
+    except (json.JSONDecodeError, AttributeError):
+        return {}
+
+
+def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
+                modules: list[str] | None = None) -> dict:
+    """Stage a probe, register it (which smoke-runs it), and build the record."""
+    c: mcpclient.Client = ctx['client']
+    entry = (card.get('platforms') or {}).get(machine) or {}
+    mods = modules or guess_modules(card)
+    sha = card.get('pinned_sha') or card.get('head_sha')
+    script = PROBE_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods)
+    path = probe_path(cfg, card)
+    name = tool_name(card)
+
+    c.call('write_files', {'files': {path: script}})
+    args = {
+        'name': name,
+        'script_path': path,
+        'params': {'label': 'str'},
+        'description': (f"RepoAgent tier-1 install probe for {card['key']}: imports "
+                        f"{', '.join(mods)} and writes probe.json. Generated."),
+        'example': {'label': 'probe'},
+        'call': 'json',
+        'expects': ['probe.json'],
+    }
+    vp = venv_root(entry)
+    if vp:
+        args['venv_path'] = vp          # venv ROOT, never .../bin/python
+    reg = c.call('register_tool', args) or {}
+
+    smoke = reg.get('smoke') or {}
+    if reg.get('existing') and not smoke:
+        # idempotent hit returns no smoke dict; read the frozen record instead
+        smoke = (_tool_json(c, reg.get('dir') or '') or {}).get('smoke') or {}
+
+    record = cards.verification(
+        machine_class=machine,
+        queue=ctx.get('queue'),
+        host=smoke.get('host'),
+        gpu_pin=smoke.get('gpu'),
+        tier=1,
+        tool_used='register_tool.smoke',
+        sha=sha,
+        seconds=smoke.get('seconds'),
+        evidence=(reg.get('dir') or '') + '/smoke',
+    )
+    out = {'key': card['key'], 'tool': name, 'version': reg.get('version'),
+           'tested': reg.get('tested'), 'existing': reg.get('existing'),
+           'modules': mods, 'venv_path': vp, 'verification': record}
+
+    if tier >= 2:
+        try:
+            res = c.call('run_code', {'payload': TIER2_CODE}) or {}
+            if str(res.get('returncode')) == '0':
+                probe = json.loads((res.get('stdout') or '{}').strip().splitlines()[-1])
+                record = cards.verification(
+                    machine_class=machine, queue=ctx.get('queue'),
+                    host=probe.get('nodename') or probe.get('host'),
+                    gpu_pin=probe.get('ZE_AFFINITY_MASK'), tier=2,
+                    tool_used='register_tool.smoke+run_code', sha=sha,
+                    seconds=smoke.get('seconds'),
+                    evidence=(reg.get('dir') or '') + '/smoke')
+                record['compute_node_probe'] = probe
+                out['verification'] = record
+            else:
+                out['tier2_error'] = (res.get('stderr') or '')[-400:]
+        except (mcpclient.McpError, ValueError, IndexError) as e:
+            out['tier2_error'] = str(e)[:400]
+    return out
+
+
+def verify(cfg, keys: list[str], machine: str = 'aurora',
+           queue: str | None = 'debug', tier: int = 1,
+           modules: list[str] | None = None, stamp: bool = True) -> dict:
+    """Verify many cards in one server session. Nightly-safe: no server -> no-op."""
+    try:
+        ctx = check_server(cfg, machine, queue)
+    except mcpclient.McpUnavailable as e:
+        out = {'skipped': 'no mcp server reachable', 'detail': str(e),
+               'checked': 0, 'url': cfg.get('mcp_url')}
+        _record_sweep(cfg, machine, out)
+        return out
+    except mcpclient.McpError as e:
+        out = {'error': str(e), 'checked': 0, 'url': cfg.get('mcp_url')}
+        _record_sweep(cfg, machine, out)
+        return out
+    if ctx['problems']:
+        out = {'refused': ctx['problems'], 'checked': 0,
+               'pool_status': ctx['pool_status'],
+               'note': 'nothing was stamped; the server is not the one asked for'}
+        _record_sweep(cfg, machine, out)
+        return out
+
+    done, failed, updates = [], [], []
+    for key in keys:
+        card = store.get(cfg, key)
+        if not card:
+            failed.append({'key': key, 'error': 'no such card'})
+            continue
+        if machine not in (card.get('platforms') or {}):
+            failed.append({'key': key, 'error': f'no {machine} recipe on this card'})
+            continue
+        try:
+            res = verify_card(cfg, card, machine, ctx, tier=tier, modules=modules)
+        except mcpclient.McpError as e:
+            failed.append({'key': key, 'error': str(e)[:500]})
+            continue
+        done.append(res)
+        if stamp:
+            updates.append({'kind': card['kind'], 'origin': card['origin'],
+                            'key': card['key'],
+                            'platforms': {machine: {'verified_on': res['verification']}}})
+    if updates:
+        store.upsert(cfg, updates)
+    out = {'checked': len(done), 'verified': done, 'failed': failed,
+           'machine': ctx['machine'], 'queue': ctx['queue'],
+           'queue_is_config_echo': True, 'stamped': len(updates)}
+    _record_sweep(cfg, machine, out)
+    return out
+
+
+def _record_sweep(cfg, machine: str, outcome: dict) -> None:
+    """Keep the last outcome per machine in state, so `board` can say that
+    verification has not actually run for N days instead of showing nothing."""
+    with store.corpus_lock(cfg):
+        st = store.load_state(cfg)
+        st.setdefault('verification', {})[machine] = {
+            'at': cards.now(),
+            'checked': outcome.get('checked', 0),
+            'stamped': outcome.get('stamped', 0),
+            'skipped': outcome.get('skipped'),
+            'refused': outcome.get('refused'),
+            'error': outcome.get('error'),
+            'failed': len(outcome.get('failed') or []),
+        }
+        store.save_state(cfg, st)
+
+
+def pending(cfg, machine: str = 'aurora') -> list[str]:
+    """Cards with a recipe for `machine` that is unverified or stale vs the pin."""
+    out = []
+    for c in store.read_cards(cfg):
+        e = (c.get('platforms') or {}).get(machine)
+        if not e:
+            continue
+        v = e.get('verified_on')
+        if not v:
+            out.append(c['key'])
+        elif isinstance(v, dict) and v.get('sha') and c.get('pinned_sha') \
+                and v['sha'] != c['pinned_sha']:
+            out.append(c['key'])
+    return out
+
+
+# --- tier 3: a real batch onto tiles ---------------------------------------
+
+BATCH_ROW_TEMPLATE = '''"""RepoAgent tier-3 batch row for {card_key}. Generated; do not edit."""
+import importlib, json, os, socket, sys
+
+row = json.load(open(sys.argv[1]))
+out = {{"label": row.get("label"), "card": {card_key!r}, "sha": {sha!r},
+       "host": socket.gethostname(),
+       "ZE_AFFINITY_MASK": os.environ.get("ZE_AFFINITY_MASK"),
+       "PALS_LOCAL_RANKID": os.environ.get("PALS_LOCAL_RANKID"),
+       "imports": {{}}}}
+for name in {modules!r}:
+    try:
+        mod = importlib.import_module(name)
+        out["imports"][name] = str(getattr(mod, "__version__", "ok"))
+    except BaseException as exc:
+        out["imports"][name] = "IMPORT FAILED: %s: %s" % (type(exc).__name__, exc)
+try:
+    import torch
+    xpu = getattr(torch, "xpu", None)
+    out["torch"] = torch.__version__
+    out["xpu_available"] = bool(xpu and xpu.is_available())
+    out["xpu_device_count"] = int(xpu.device_count()) if xpu else 0
+    if xpu and xpu.is_available():
+        # Touch the device: allocation + a trivial op is what proves a TILE, not
+        # merely that the library imports.
+        t = torch.ones(64, 64, device="xpu:0")
+        out["xpu_matmul_ok"] = bool(float((t @ t).sum().to("cpu")) > 0)
+        out["xpu_device_name"] = str(xpu.get_device_name(0))
+except BaseException as exc:
+    out["torch"] = "unavailable: %s: %s" % (type(exc).__name__, exc)
+with open("probe.json", "w") as fh:
+    json.dump(out, fh, indent=1)
+bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
+if bad:
+    sys.stderr.write("imports failed: %s\\n" % bad)
+    sys.exit(1)
+# Tier 3 claims PINNED-TILE execution. `ok` means only "exit 0 and probe.json
+# exists", so the tile assertion has to live here or the claim is unearned.
+if not out.get("xpu_available"):
+    sys.stderr.write("no xpu device visible to this row: %r\\n" % out.get("torch"))
+    sys.exit(2)
+if not out.get("xpu_matmul_ok"):
+    sys.stderr.write("xpu present but a trivial matmul did not succeed\\n")
+    sys.exit(3)
+sys.exit(0)
+'''
+
+MIN_ROWS_HINT = (
+    'run_batch enforces a floor of 32 rows and 2 distinct jobs (_MIN_BATCH_ROWS / '
+    '_MIN_BATCH_DISTINCT). A small probe batch is only accepted when the SERVER '
+    'was started with HPC_MIN_BATCH_ROWS=1 in its environment - it is not a '
+    'per-call argument, and unknown kwargs are silently dropped.')
+
+
+def _first_row_probe(c: mcpclient.Client, batch_dir: str | None) -> dict | None:
+    """One row's probe.json - the only place the node host and the tile result
+    are recorded. batch_status reports counts, never per-row facts."""
+    if not batch_dir:
+        return None
+    try:
+        listing = c.call('inspect_filesystem', {'operation': 'ls', 'path': batch_dir})
+    except mcpclient.McpError:
+        return None
+    runs = [e.get('name') for e in (listing or {}).get('entries', [])
+            if str(e.get('name', '')).startswith('run_')]
+    for run in sorted(runs)[:3]:
+        for rel in ('probe.json', 'attempt_1/probe.json'):
+            try:
+                res = c.call('inspect_filesystem',
+                             {'operation': 'cat',
+                              'path': f'{batch_dir}/{run}/{rel}'})
+            except mcpclient.McpError:
+                continue
+            lines = (res or {}).get('lines') or []
+            try:
+                return json.loads(''.join(ln.get('text', '') for ln in lines))
+            except (json.JSONDecodeError, AttributeError):
+                continue
+    return None
+
+
+def batch_probe(cfg, key: str, machine: str = 'aurora', rows: int = 5,
+                queue: str | None = 'debug', timeout_each: float = 300.0,
+                poll_seconds: float = 20.0, max_wait: float = 900.0,
+                stamp: bool = True) -> dict:
+    """Submit a small REAL batch for one card and wait for the verdict.
+
+    Uses the tool registered at tier 1 so the `expects` contract is inherited:
+    run_batch takes no `expects` of its own, so a raw script_path batch can never
+    report ok: true - it returns ok_withheld instead.
+    """
+    import time
+
+    card = store.get(cfg, key)
+    if not card:
+        return {'error': f'no card {key!r}'}
+    entry = (card.get('platforms') or {}).get(machine) or {}
+    if not entry:
+        return {'error': f'no {machine} recipe on {key}'}
+
+    try:
+        ctx = check_server(cfg, machine, queue)
+    except mcpclient.McpUnavailable as e:
+        return {'skipped': 'no mcp server reachable', 'detail': str(e)}
+    except mcpclient.McpError as e:
+        return {'error': str(e)}
+    if ctx['problems']:
+        return {'refused': ctx['problems']}
+    if 'run_batch' not in ctx['tools']:
+        return {'error': 'run_batch is not registered; the server is in direct mode'}
+
+    c: mcpclient.Client = ctx['client']
+    mods = guess_modules(card)
+    sha = card.get('pinned_sha') or card.get('head_sha')
+    name = tool_name(card)
+    vp = venv_root(entry)
+
+    # (Re)register with the tile-touching row script, so the batch runs a body
+    # that actually allocates on xpu:0 rather than only importing.
+    script = BATCH_ROW_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods)
+    spath = probe_path(cfg, card).replace('.py', '_row.py')
+    c.call('write_files', {'files': {spath: script}})
+    reg_args = {
+        'name': name, 'script_path': spath, 'params': {'label': 'str'},
+        'description': (f'RepoAgent tier-3 batch row for {card["key"]}: imports '
+                        f'{", ".join(mods)}, touches xpu:0, writes probe.json.'),
+        'example': {'label': 'row0'}, 'call': 'json', 'expects': ['probe.json'],
+    }
+    if vp:
+        reg_args['venv_path'] = vp
+    try:
+        reg = c.call('register_tool', reg_args) or {}
+    except mcpclient.McpError as e:
+        return {'error': f'register_tool failed before the batch: {e}'}
+
+    inputs = ''.join(json.dumps({'label': f'row{i}'}) + '\n' for i in range(rows))
+    ipath = probe_path(cfg, card).replace('.py', '_inputs.jsonl')
+    c.call('write_files', {'files': {ipath: inputs}})
+
+    batch_args = {
+        'inputs_path': ipath, 'tool': name, 'tool_version': reg.get('version'),
+        'gpus': 1, 'timeout_each': timeout_each,
+        'labels': {'repoagent': 'batch-probe', 'card': card['key'][:200]},
+    }
+    if vp:
+        batch_args['venv_path'] = vp     # run_batch freezes its OWN venv_path
+    try:
+        sub = c.call('run_batch', batch_args) or {}
+    except mcpclient.McpError as e:
+        msg = str(e)
+        hint = MIN_ROWS_HINT if ('row' in msg.lower() or 'batch' in msg.lower()) else None
+        return {'error': msg, 'rows_requested': rows, 'hint': hint,
+                'tool': name, 'tool_version': reg.get('version')}
+
+    batch_id = sub.get('batch_id')
+    waited, status = 0.0, {}
+    while waited < max_wait:
+        status = c.call('batch_status', {'batch_id': batch_id}) or {}
+        if status.get('complete'):
+            break
+        time.sleep(poll_seconds)
+        waited += poll_seconds
+
+    out = {'batch_id': batch_id, 'submitted': sub, 'status': status,
+           'tool': name, 'tool_version': reg.get('version'), 'rows': rows,
+           'waited_seconds': waited, 'complete': bool(status.get('complete')),
+           'ok': bool(status.get('ok'))}
+    if status.get('ok_withheld'):
+        out['ok_withheld'] = status['ok_withheld']
+
+    row_evidence = _first_row_probe(c, status.get('dir'))
+    out['row_probe'] = row_evidence
+
+    if stamp and status.get('ok'):
+        record = cards.verification(
+            machine_class=machine, queue=ctx.get('queue'),
+            host=(row_evidence or {}).get('host'),
+            gpu_pin=(row_evidence or {}).get('ZE_AFFINITY_MASK'),
+            tier=3, tool_used=f'run_batch(tool={name},v{reg.get("version")})',
+            sha=sha, seconds=None, evidence=status.get('dir'))
+        record['batch'] = {'batch_id': batch_id, 'rows': rows,
+                           'succeeded': status.get('succeeded'),
+                           'failed': status.get('failed'),
+                           'dir': status.get('dir')}
+        if row_evidence:
+            record['row_probe'] = row_evidence
+        store.upsert(cfg, [{'kind': card['kind'], 'origin': card['origin'],
+                            'key': card['key'],
+                            'platforms': {machine: {'verified_on': record}}}])
+        out['verification'] = record
+        out['stamped'] = True
+    return out

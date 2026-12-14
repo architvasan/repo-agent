@@ -1,0 +1,26 @@
+{
+  "corpus_dir": "~/Desktop/RepoLibrary",
+  "skills_out_dir": "~/Desktop/RepoLibrary/_skills",
+  "index_dir": "~/Desktop/RepoLibrary/_index",
+  "code_dirs": [
+    "~/Desktop/Code"
+  ],
+  "kg_triples": "~/.hermes/kg/global.triples.jsonl",
+  "skillaxe_set_upstream": "~/Desktop/Projects/Cancer_Drug_Discovery_Project/NMNAT-2/campaign_loam/skills/_skillaxe/set_upstream.py",
+  "gh_bin": "gh",
+  "python_bin": "python3",
+  "platforms": [
+    "aurora",
+    "polaris",
+    "jupiter",
+    "local"
+  ],
+  "default_tracks": "main",
+  "drift_ttl_days": 7,
+  "port": 8788,
+  "encoder": "sentence-transformers/all-MiniLM-L6-v2",
+  "encoder_dim": 384,
+  "mcp_url": "http://127.0.0.1:8042/mcp",
+  "obsidian_vault": "/Users/architvasan/Documents/Obsidian Vault",
+  "tokens_dir": "Tokens for login"
+}

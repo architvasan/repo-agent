@@ -1,0 +1,24 @@
+# Machine-specific config: absolute paths, the Obsidian vault location, the
+# software root. config.example.json is the committed template.
+config.json
+
+# Filled-in loam server configs. These carry the allocation account, the Globus
+# endpoint UUID and filesystem roots -- loam's own site-profile template says
+# "Never commit a filled-in profile: it holds your allocation and filesystem
+# roots." The same applies here. deploy/serve_only.py and the build script are
+# code and DO travel.
+deploy/*.yaml
+deploy/*.yaml.bak
+
+# Build artifact: regenerate with `python3 scripts/build_mac_app.py`, which
+# bakes in this machine's absolute interpreter path.
+RepoAgent.app/
+
+# The corpus itself lives at ~/Desktop/RepoLibrary, outside this repo, and is
+# never committed: it is derived third-party README text, rebuilt nightly.
+RepoLibrary/
+*.jsonl
+
+__pycache__/
+*.py[cod]
+.DS_Store

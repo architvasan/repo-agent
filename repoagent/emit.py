@@ -1,0 +1,276 @@
+"""Emit a card as SKILL.md - the one format that serves BOTH harnesses.
+
+Verified against loam@develop 976e365: loam's loader is a strict superset of
+Claude Code's. Same filename, same YAML frontmatter, body verbatim and UNCAPPED
+(skills.py:36, unlike read_file/fetch_url which cap at 20k). `name` and
+`description` are optional there with a dir-name fallback; `systems:` is inert in
+Claude Code. So: flat <root>/<skill-name>/SKILL.md satisfies both.
+
+Two rules the body must obey, for different reasons:
+
+* Literal paths and allocation accounts are PARAMETERIZED. loam's
+  layout_problems() forbids /Users/, /flare/, /lus/, /e/project, /opt/aurora and
+  `-A NAME`, but compliance is the lesser reason - a concrete /flare path copied
+  verbatim by a weak agent on another allocation simply fails. The literal form
+  stays in the card as provenance.
+* Warnings are PROSE, at the top. A Nemotron-class model will not infer caution
+  from `drifted: true`.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from . import cards
+
+# The configured install root, parameterized first so the generic /flare rule
+# below cannot shred it into ${LOAM_SOFTWARE_ROOT}/avasan/Software/...
+def _root_rules(cfg):
+    """On Aurora `/flare/<PROJ>` and `/lus/flare/projects/<PROJ>` are the SAME
+    filesystem spelled two ways - the site profile uses the second, campaigns and
+    skills usually the first. Both must map to the same variable, or one spelling
+    silently becomes ${PROJECT_ROOT} while the other becomes the install root."""
+    if not cfg:
+        return []
+    root = (cfg.get('software_root') or '').rstrip('/')
+    var = cfg.get('software_root_var') or 'REPOAGENT_SOFTWARE_ROOT'
+    if not root:
+        return []
+    spellings = {root}
+    m = re.match(r'^/flare/(.+)$', root)
+    if m:
+        spellings.add(f'/lus/flare/projects/{m.group(1)}')
+    m = re.match(r'^/lus/flare/projects/(.+)$', root)
+    if m:
+        spellings.add(f'/flare/{m.group(1)}')
+    # longest first, so a prefix never shadows the fuller spelling
+    return [(re.compile(re.escape(s)), '${' + var + '}')
+            for s in sorted(spellings, key=len, reverse=True)]
+
+
+# (pattern, replacement) - replacement is an env var the campaign already sets.
+PARAMETERIZE = [
+    # /lus BEFORE /flare, and /flare anchored to a path boundary: otherwise the
+    # generic rule matches the `flare/projects` substring inside a /lus path and
+    # yields `/lus${LOAM_SOFTWARE_ROOT}/...`.
+    (re.compile(r'/lus/[A-Za-z0-9_\-]+/projects/[A-Za-z0-9_\-]+'), '${PROJECT_ROOT}'),
+    (re.compile(r'(?<![\w/])/flare/[A-Za-z0-9_\-]+'), '${LOAM_SOFTWARE_ROOT}'),
+    (re.compile(r'/e/project/[A-Za-z0-9_\-]+'), '${PROJECT_ROOT}'),
+    (re.compile(r'/opt/aurora/[0-9.]+'), '${AURORA_RELEASE}'),
+    (re.compile(r'/Users/[A-Za-z0-9_\-.]+'), '${HOME}'),
+    (re.compile(r'/home/[A-Za-z0-9_\-.]+'), '${HOME}'),
+    (re.compile(r'(?<![\w-])-A\s+[A-Za-z0-9_\-]+'), '-A ${PBS_ACCOUNT}'),
+    (re.compile(r'--account=[A-Za-z0-9_\-]+'), '--account=${PBS_ACCOUNT}'),
+    (re.compile(r'^(\s*account:\s*)\S+', re.M), r'\1${PBS_ACCOUNT}'),
+]
+
+FORBIDDEN = re.compile(r'/flare/|/lus/|/e/project|/opt/aurora|/Users/'
+                       r'|(?<![\w-])-A\s+(?!\$\{)[A-Za-z0-9_\-]+'
+                       r'|--account=(?!\$\{)')
+
+
+def parameterize(text: str, cfg=None) -> str:
+    for pat, rep in _root_rules(cfg) + PARAMETERIZE:
+        text = pat.sub(rep, text)
+    return text
+
+
+def _secret_leak(text: str) -> list[str]:
+    """A rendered skill is published to agents; a live credential in one is the
+    worst thing this corpus could emit. Cards hold pointers, so any value here
+    means something bypassed that rule."""
+    bad = []
+    for pat, why in (
+            (r'\bhf_[A-Za-z0-9]{20,}', 'huggingface token'),
+            (r'\bgh[pousr]_[A-Za-z0-9]{20,}', 'github token'),
+            (r'\bsk-[A-Za-z0-9]{20,}', 'openai-style key'),
+            (r'(?i)\b(api[_ -]?key|token|secret|password)\s*[:=]\s*[A-Za-z0-9_\-]{16,}',
+             'inline credential')):
+        if re.search(pat, text):
+            bad.append(f'SECRET LEAK: looks like a {why} in the rendered skill')
+    return bad
+
+
+def lint(body: str) -> list[str]:
+    """Mirror of loam skills.py:41-54,93-99 so emission fails loudly, not in CI."""
+    problems = []
+    for m in FORBIDDEN.finditer(body):
+        problems.append(f'forbidden literal at offset {m.start()}: {m.group(0)!r}')
+    problems.extend(_secret_leak(body))
+    return problems
+
+
+def skill_name(card: dict) -> str:
+    base = (card.get('name') or card.get('origin') or 'unknown').rsplit('/', 1)[-1]
+    return re.sub(r'[^a-z0-9\-]+', '-', base.lower()).strip('-') or 'unknown'
+
+
+def _yaml_scalar(v: str) -> str:
+    v = str(v).replace('\n', ' ').strip()
+    if not v:
+        return "''"
+    if re.search(r'[:#\[\]{}&*!|>\'"%@`]', v) or v[0] in '-?,':
+        return "'" + v.replace("'", "''") + "'"
+    return v
+
+
+def _yaml_list(vals: list[str]) -> str:
+    return '[' + ', '.join(_yaml_scalar(v) for v in vals) + ']'
+
+
+def frontmatter(card: dict, cfg=None) -> str:
+    plats = sorted(card.get('platforms') or {})
+    systems = [p for p in plats if p != 'local'] or ['all']
+    desc = (card.get('capability') or '').strip().replace('\n', ' ')
+    if not desc:
+        desc = f"Software artifact {card.get('origin') or card.get('name')}."
+    # description is the ONLY text in loam's catalog (skills.py:23-25) and so the
+    # only thing driving selection - keep it a capability sentence, not a title.
+    lines = [
+        '---',
+        f'name: {skill_name(card)}',
+        f'description: {_yaml_scalar(desc[:300])}',
+        f'systems: {_yaml_list(systems)}',
+    ]
+    if card.get('consumes'):
+        lines.append(f"consumes: {_yaml_list(card['consumes'])}")
+    if card.get('produces'):
+        lines.append(f"produces: {_yaml_list(card['produces'])}")
+    lines.append('---')
+    return '\n'.join(lines)
+
+
+def body(card: dict, cfg=None) -> str:
+    ttl = (cfg.get('drift_ttl_days') if cfg else 7) or 7
+    warn = cards.serve_warnings(card, ttl)
+    out: list[str] = []
+
+    if warn:
+        out.append('## Read this first\n')
+        for w in warn:
+            out.append(f'- **{w}**')
+        out.append('')
+
+    origin = card.get('origin') or ''
+    out.append('## What this is\n')
+    out.append((card.get('capability') or 'No capability recorded.').strip())
+    out.append('')
+    if origin:
+        out.append(f'- Upstream: `{origin}`' + (f' ({card["url"]})' if card.get('url') else ''))
+    if card.get('pinned_sha'):
+        out.append(f"- Claims verified against commit `{card['pinned_sha']}` "
+                   f"on {card.get('pinned_verified') or 'an unrecorded date'}.")
+    if card.get('tracks'):
+        out.append(f"- Docs track branch `{card['tracks']}`"
+                   + (f"; upstream HEAD was `{card['head_sha']}` when last checked "
+                      f"({card.get('head_checked')})." if card.get('head_sha') else '.'))
+    lcl = card.get('local') or {}
+    if lcl.get('canonical_path'):
+        out.append(f"- A checkout exists on this machine at `{lcl['canonical_path']}`"
+                   + (f" (branch `{lcl['canonical_branch']}`)" if lcl.get('canonical_branch') else '')
+                   + '. **This is what actually runs here** - prefer it over upstream '
+                     'for invocation details.')
+        if lcl.get('other_checkouts'):
+            out.append(f"- {len(lcl['other_checkouts'])} other checkout(s) of the same "
+                       'upstream exist on this machine and are NOT canonical. Do not use them.')
+    out.append('')
+
+    if card.get('entry_points'):
+        out.append('## Entry points\n')
+        out.append('Names only - signatures are not yet extracted, so confirm an '
+                   'argument before relying on it.\n')
+        for e in card['entry_points']:
+            out.append(f'- `{e}`')
+        out.append('')
+
+    verified = [v for v in (card.get('capabilities_verified') or []) if v.get('present')]
+    if verified:
+        out.append('## Verified capabilities\n')
+        for v in verified:
+            out.append(f"- `{v['claim']}` - present at "
+                       f"[{v.get('path') or 'source'}]({v.get('permalink')})")
+        out.append('')
+    denied = [v for v in (card.get('capabilities_verified') or [])
+              if v.get('present') is False]
+    if denied:
+        out.append('## Checked and NOT present\n')
+        out.append('These terms were searched for in the pinned source and not found. '
+                   'Do not use them.\n')
+        for v in denied:
+            out.append(f"- `{v['claim']}`")
+        out.append('')
+
+    plats = card.get('platforms') or {}
+    if plats:
+        out.append('## Running it per machine\n')
+        for name in sorted(plats):
+            p = plats[name]
+            out.append(f'### {name}\n')
+            v = p.get('verified_on')
+            if v:
+                out.append(f'Verified by a real run: {cards.verified_summary(v)}.\n')
+                if isinstance(v, dict):
+                    if int(v.get('tier') or 0) < 3:
+                        out.append(
+                            f"**Scope of that check:** {v.get('tier_meaning')}. "
+                            f"Execution pinned to a GPU tile has NOT been confirmed, "
+                            f"so a device or affinity error can still surface on "
+                            f"first real use.\n")
+                    if v.get('queue_is_config_echo'):
+                        out.append(
+                            f"The queue above ({v.get('queue')}) is what the MCP "
+                            f"server was configured with at startup, not a reading "
+                            f"from the live scheduler.\n")
+                    cnp = v.get('compute_node_probe')
+                    if cnp:
+                        out.append('Compute-node probe:\n')
+                        out.append('```json\n' + json.dumps(cnp, indent=1) + '\n```\n')
+            else:
+                out.append('**Not verified on this machine.** No job has confirmed this '
+                           'recipe; it may waste a queue slot and allocation.\n')
+            if p.get('fork'):
+                out.append(f"Use the machine-specific fork `{p['fork']}`, not upstream.\n")
+            if p.get('modules'):
+                out.append('```bash\n' + '\n'.join(p['modules']) + '\n```\n')
+            if p.get('env'):
+                out.append('```bash\n' + '\n'.join(
+                    f'export {k}={v}' for k, v in p['env'].items()) + '\n```\n')
+            if p.get('install'):
+                out.append('```bash\n' + '\n'.join(p['install']) + '\n```\n')
+            if p.get('notes'):
+                out.append(p['notes'] + '\n')
+        out.append('')
+
+    if card.get('unresolved'):
+        out.append('## Unresolved\n')
+        out.append(card['unresolved'] + '\n')
+
+    out.append('## Provenance\n')
+    out.append(f"- Card key: `{card.get('key')}`")
+    out.append(f"- Seeded from: {card.get('source')}")
+    docs = card.get('docs') or {}
+    if docs.get('origin_of_docs'):
+        out.append(f"- Docs read from: {docs['origin_of_docs']}"
+                   + (f" ({docs.get('fetched')})" if docs.get('fetched') else ''))
+    prov = card.get('provenance') or {}
+    if prov.get('paper_count'):
+        out.append(f"- Found via {prov['paper_count']} paper(s) in the knowledge graph; "
+                   f"first evidence: {prov.get('evidence')}")
+    out.append('')
+    return parameterize('\n'.join(out), cfg)
+
+
+def render(card: dict, cfg=None) -> str:
+    return frontmatter(card, cfg) + '\n\n' + body(card, cfg)
+
+
+def write(cfg, card: dict, out_dir: Path | None = None) -> dict:
+    root = Path(out_dir or cfg.skills_out_dir)
+    d = root / skill_name(card)
+    d.mkdir(parents=True, exist_ok=True)
+    text = render(card, cfg)
+    problems = lint(text)
+    (d / 'SKILL.md').write_text(text)
+    return {'path': str(d / 'SKILL.md'), 'skill': skill_name(card),
+            'lint_problems': problems, 'bytes': len(text)}

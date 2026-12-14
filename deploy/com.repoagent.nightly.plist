@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.repoagent.nightly</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>/Users/architvasan/Desktop/Code/ClaudeSuggestions/repo_agent/deploy/nightly.sh</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>3</integer>
+    <key>Minute</key><integer>15</integer>
+  </dict>
+  <!-- Laptop asleep at 03:15: run once it wakes rather than skipping the day. -->
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>/Users/architvasan/Desktop/RepoLibrary/_state/logs/launchd.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/architvasan/Desktop/RepoLibrary/_state/logs/launchd.err</string>
+</dict>
+</plist>
