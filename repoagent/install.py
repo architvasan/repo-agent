@@ -37,6 +37,53 @@ DEFAULT_MODULES = ['module use /soft/modulefiles', 'module load frameworks/2026.
 SECRETS_REMOTE = '$HOME/.repoagent/secrets.env'
 
 
+def _cmd_shape(step: str) -> str:
+    """A step reduced to what it DOES, with paths collapsed.
+
+    install_literal holds real paths and install holds ${REPOAGENT_SOFTWARE_ROOT}
+    ones, and build_script gets no config to expand either, so the two can never
+    be compared literally. Flags and commands are what matter here: an absent
+    --no-build-isolation is a real divergence, a different root is not. Every
+    absolute or variable-rooted path therefore collapses to its last two
+    component. Two components would be asymmetric -- a literal
+    /flare/.../RepoAgent_Suggestions/software keeps a parent the variable form
+    ${REPOAGENT_SOFTWARE_ROOT}/software does not have -- and one component still
+    keeps software/chai-lab distinct from software/boltz, which is what matters.
+    """
+    out = []
+    for tok in step.split():
+        if tok.startswith('/') or tok.startswith('${') or '${' in tok:
+            parts = [x for x in re.split(r'[/]', tok) if x and not x.startswith('${')]
+            out.append(parts[-1] if parts else '<path>')
+        else:
+            out.append(tok)
+    return ' '.join(out)
+
+
+def _shadow_warning(entry: dict) -> dict | None:
+    """`install_literal` silently wins over `install`; say so when they disagree.
+
+    Both fields are deliberate -- the card-literal path versus the emitted
+    parameterized one -- but build_script prefers install_literal, so editing
+    only `install` (which is what the SKILL renders and what the GUI edits)
+    changes the docs and NOT the script that runs. That failure mode is
+    invisible and cost a real debugging cycle: the skill showed a corrected pip
+    command while the node kept running the old one.
+    """
+    lit, par = entry.get('install_literal'), entry.get('install')
+    if not lit or not par:
+        return None
+    a = [_cmd_shape(s) for s in lit]
+    b = [_cmd_shape(s) for s in par]
+    if a == b:
+        return None
+    return {'field_used': 'install_literal',
+            'why': 'install_literal shadows install, so the script above is the '
+                   'literal one. Edit BOTH or the change never reaches the node.',
+            'only_in_install_literal': [s for s in a if s not in b],
+            'only_in_install': [s for s in b if s not in a]}
+
+
 def build_script(card: dict, machine: str = 'aurora',
                  secret_envs: list[str] | None = None) -> dict:
     """The one bash script to run, plus what was held back and why.
@@ -110,8 +157,12 @@ def build_script(card: dict, machine: str = 'aurora',
         *[_idempotent(s) for s in run],
         'echo "--- install done ---"',
     ])
-    return {'script': body, 'steps_run': len(run), 'held_back': held,
-            'modules': modules, 'secrets_wired': wired}
+    out = {'script': body, 'steps_run': len(run), 'held_back': held,
+           'modules': modules, 'secrets_wired': wired}
+    shadow = _shadow_warning(entry)
+    if shadow:
+        out['shadowed_fields'] = shadow
+    return out
 
 
 def _write_secrets_payload(env_body: str) -> str:
