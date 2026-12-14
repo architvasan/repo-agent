@@ -151,11 +151,50 @@ function open_(k){fetch('/api/card?key='+encodeURIComponent(k)).then(r=>r.json()
   (c.url?'<p><a href="'+esc(c.url)+'" target="_blank">'+esc(c.origin)+' ↗</a></p>':'<p class="muted">'+esc(c.key)+'</p>')+
   '<p>'+esc(c.capability||'')+'</p>'+
   (d.warnings.length?'<pre>'+esc(d.warnings.join('\n\n'))+'</pre>':'')+
+  '<h3>Shelf</h3><p><select id="ed_subject">'+
+    Object.keys(D.subject_labels||{}).concat(['unsorted']).map(s=>
+      '<option value="'+esc(s)+'"'+(((c.subject||'unsorted')===s)?' selected':'')+'>'+
+      esc((D.subject_labels||{})[s]||s)+'</option>').join('')+
+   '</select> <button onclick="save_subject(\''+c.key+'\')">Move</button> '+
+   '<span class="muted">'+esc(c.subject_source==='manual'?'set by you':(c.subject_why||''))+'</span></p>'+
+  '<h3>Should we use this?</h3>'+
+   '<p>'+['use','trial','avoid','undecided'].map(v=>
+     '<label style="margin-right:12px"><input type="radio" name="verdict" value="'+v+'"'+
+     (((c.review||{}).verdict||'undecided')===v?' checked':'')+'> '+v+'</label>').join('')+'</p>'+
+   '<p><textarea id="ed_reason" rows="2" style="width:100%" placeholder="why - this is shown in the skill">'+
+     esc((c.review||{}).reason||'')+'</textarea></p>'+
+   '<p><button onclick="save_review(\''+c.key+'\')">Save verdict</button> '+
+    '<span class="muted">A judgement, not a verification. Appears in the emitted skill.</span></p>'+
+  '<h3>Capability (one sentence, used for retrieval)</h3>'+
+   '<p><textarea id="ed_cap" rows="2" style="width:100%">'+esc(c.capability||'')+'</textarea> '+
+    '<button onclick="save_field(\''+c.key+'\',\'capability\',\'ed_cap\')">Save</button></p>'+
+  '<h3>Notes appended to the skill</h3>'+
+   '<p class="muted">Edit this, not the SKILL.md file - the file is regenerated on every emit, so a direct edit is discarded.</p>'+
+   '<p><textarea id="ed_add" rows="4" style="width:100%" placeholder="gotchas, correct invocation, what the README gets wrong...">'+
+     esc(c.skill_addendum||'')+'</textarea> '+
+    '<button onclick="save_field(\''+c.key+'\',\'skill_addendum\',\'ed_add\')">Save &amp; re-emit</button></p>'+
+  '<p id="saved" class="muted"></p>'+
   '<p><button onclick="document.getElementById(\'sk\').style.display=\'block\'">Show emitted SKILL.md</button> '+
   '<button onclick="close_()">Close</button></p>'+
   '<pre id="sk" style="display:none">'+esc(d.skill)+'</pre>'+
   '<h3>Card</h3><pre>'+esc(JSON.stringify(c,null,1))+'</pre>';
  document.getElementById('modal').style.display='block';});}
+function post_(path,body,then){fetch(path,{method:'POST',
+  headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+ .then(r=>r.json()).then(d=>{
+   const el=document.getElementById('saved');
+   if(!d.ok){if(el)el.textContent='FAILED: '+(d.error||'unknown');return;}
+   if(el)el.textContent='saved'+(d.reemitted?' and re-emitted '+d.reemitted.split('/_skills/').pop():'')
+     +(d.reemit_error?' (re-emit FAILED: '+d.reemit_error+')':'');
+   if(then)then(d);
+   fetch('/api/data').then(r=>r.json()).then(x=>{D=x;render();});});}
+function save_subject(k){post_('/api/card/subject',
+  {key:k,subject:document.getElementById('ed_subject').value});}
+function save_review(k){const v=document.querySelector('input[name=verdict]:checked');
+  post_('/api/card/review',{key:k,verdict:v?v.value:'undecided',
+    reason:document.getElementById('ed_reason').value});}
+function save_field(k,f,id){post_('/api/card/edit',
+  {key:k,field:f,value:document.getElementById(id).value});}
 function close_(){document.getElementById('modal').style.display='none';}
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
@@ -235,6 +274,82 @@ def make_handler(cfg):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):
+            import datetime
+            u = urlparse(self.path)
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                payload = json.loads(self.rfile.read(n) or b'{}')
+            except Exception as e:                              # noqa: BLE001
+                return self._send(json.dumps({'ok': False,
+                                              'error': f'bad body: {e}'}).encode(),
+                                  'application/json')
+            key = payload.get('key')
+            card = store.get(cfg, key) if key else None
+            if not card:
+                return self._send(json.dumps(
+                    {'ok': False, 'error': f'no card {key!r}'}).encode(),
+                    'application/json')
+            now = datetime.date.today().isoformat()
+            patch = {'kind': card['kind'], 'origin': card['origin'], 'key': key}
+
+            if u.path == '/api/card/subject':
+                want = payload.get('subject') or subjects_mod.UNSORTED
+                known = set(subjects_mod.load(cfg)) | {subjects_mod.UNSORTED}
+                if want not in known:
+                    return self._send(json.dumps(
+                        {'ok': False, 'error': f'unknown subject {want!r}',
+                         'known': sorted(known)}).encode(), 'application/json')
+                # Marked 'manual' so `subjects --classify` will not overwrite it.
+                patch.update({'subject': want, 'subject_source': 'manual',
+                              'subject_why': 'set from the dashboard',
+                              'subject_confidence': 'manual'})
+            elif u.path == '/api/card/review':
+                verdict = payload.get('verdict')
+                if verdict not in ('use', 'avoid', 'trial', 'undecided'):
+                    return self._send(json.dumps(
+                        {'ok': False, 'error': 'verdict must be use|avoid|trial|undecided'}
+                    ).encode(), 'application/json')
+                if verdict == 'undecided' and not (payload.get('reason') or '').strip():
+                    patch['review'] = store.CLEAR
+                else:
+                    patch['review'] = {'verdict': verdict,
+                                       'reason': (payload.get('reason') or '').strip(),
+                                       'at': now}
+            elif u.path == '/api/card/edit':
+                field = payload.get('field')
+                if field not in ('capability', 'skill_addendum'):
+                    return self._send(json.dumps(
+                        {'ok': False,
+                         'error': 'field must be capability|skill_addendum'}).encode(),
+                        'application/json')
+                val = (payload.get('value') or '').strip()
+                # Empty means ERASE here, not 'no opinion': a curator clearing
+                # a note in the GUI must actually remove it.
+                patch[field] = val or store.CLEAR
+            else:
+                return self._send(json.dumps({'ok': False, 'error': 'no such route'}
+                                             ).encode(), 'application/json')
+
+            store.upsert(cfg, [patch], source='dashboard')
+            updated = store.get(cfg, key)
+            out = {'ok': True, 'key': key}
+            # Re-emit so the SKILL.md on disk matches the card that was just
+            # edited; otherwise the agent-facing file silently lags the GUI.
+            if payload.get('reemit', True):
+                try:
+                    everything = store.read_cards(cfg)
+                    r = emit.write(cfg, updated, corpus=everything)
+                    out['reemitted'] = r['path']
+                    out['lint_problems'] = r['lint_problems']
+                except Exception as e:                          # noqa: BLE001
+                    out['reemit_error'] = f'{type(e).__name__}: {e}'
+            for f in ('subject', 'subject_source', 'review', 'capability',
+                      'skill_addendum'):
+                out[f] = updated.get(f)
+            return self._send(json.dumps(out, default=str).encode(),
+                              'application/json')
 
         def do_GET(self):
             u = urlparse(self.path)

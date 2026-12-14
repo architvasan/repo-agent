@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
 import sys
 from pathlib import Path
 
-from . import cards, install as install_mod, servers as servers_mod, \
+from . import api as api_mod, cards, install as install_mod, servers as servers_mod, \
     subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
 from . import sources
 
@@ -156,19 +157,31 @@ def cmd_serve(cfg, a):
 
 
 def cmd_emit(cfg, a):
-    targets = ([_resolve(cfg, a.target)] if a.target else store.read_cards(cfg))
+    # Disambiguate against the WHOLE corpus, not just the targets: emitting one
+    # card must give it the same directory name a full emit would, or a single
+    # re-emit silently reintroduces the collision it was meant to fix.
+    everything = store.read_cards(cfg)
+    targets = ([_resolve(cfg, a.target)] if a.target else everything)
     targets = [t for t in targets if t]
     if a.only_pinned:
         targets = [c for c in targets if c.get('pinned_sha')]
+    elif not a.target and not a.all:
+        # Default to cards that are actually curated. Emitting the whole corpus
+        # writes hundreds of near-empty skills (`linux`, `numpy`, `unknown`) into
+        # a directory that is also on loam's skills_dirs, burying the real ones.
+        targets = [c for c in targets if c.get('platforms') or c.get('pinned_sha')]
     if a.limit:
         targets = targets[:a.limit]
     written, problems = [], []
     for c in targets:
-        r = emit.write(cfg, c, out_dir=a.out)
+        r = emit.write(cfg, c, out_dir=a.out, corpus=everything)
         written.append(r['path'])
         if r['lint_problems']:
             problems.append({'key': c['key'], 'problems': r['lint_problems']})
+    import collections
+    dirs = collections.Counter(pathlib.Path(w).parent.name for w in written)
     return _out({'written': len(written), 'out_dir': str(a.out or cfg.skills_out_dir),
+                 'collisions': {d: n for d, n in dirs.items() if n > 1},
                  'lint_problems': problems,
                  'hint': 'point loam at this root with skills_dirs: [<out_dir>], '
                          'and symlink it into ~/.claude/skills/ for Claude Code',
@@ -268,6 +281,17 @@ def cmd_install_platform(cfg, a):
             cfg, k, machine=a.machine, queue=(None if a.any_queue else a.queue),
             timeout=a.timeout, dry_run=a.dry_run, with_secrets=a.with_secrets))
     return _out({'machine': a.machine, 'count': len(out), 'results': out})
+
+
+def cmd_api(cfg, a):
+    """Read a package's callable surface from its source at the pinned sha."""
+    if a.show:
+        card = store.get(cfg, a.keys[0]) if a.keys else None
+        if not card:
+            return _out({'error': 'give a card key with --show'})
+        return _out(card.get('api') or {'error': 'not extracted yet'})
+    return _out(api_mod.refresh(cfg, keys=a.keys or None, limit=a.limit,
+                                max_files=a.max_files))
 
 
 def cmd_subjects(cfg, a):
@@ -425,6 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser('emit', help='write SKILL.md files')
     s.add_argument('target', nargs='?')
     s.add_argument('--out', type=Path)
+    s.add_argument('--all', action='store_true',
+                   help='emit EVERY card, including uncurated stubs (rarely wanted)')
     s.add_argument('--only-pinned', action='store_true')
     s.add_argument('--limit', type=int)
     s.set_defaults(fn=cmd_emit)
@@ -489,6 +515,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help='read declared secret pointers from the Obsidian vault and '
                         'place them in a 0600 file on the machine (one transport)')
     s.set_defaults(fn=cmd_install_platform)
+
+    s = sub.add_parser('api',
+                       help="read a package's functions/CLI from source at its sha")
+    s.add_argument('keys', nargs='*')
+    s.add_argument('--limit', type=int, default=10,
+                   help='max cards per run (each hits the GitHub API)')
+    s.add_argument('--max-files', type=int, default=8,
+                   help='source files to read per card')
+    s.add_argument('--show', action='store_true', help='print what is stored')
+    s.set_defaults(fn=cmd_api)
 
     s = sub.add_parser('subjects', help='library shelves; classify cards into them')
     s.add_argument('keys', nargs='*', help='limit --classify to these cards')

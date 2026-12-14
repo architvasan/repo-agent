@@ -112,6 +112,14 @@ def _rewrite_kind(cfg, kind: str, records: list[dict]) -> None:
 _BOOL_OWNED_BY_UPDATES = ('drifted', 'archived')
 
 
+# A deliberate erase. `_merge` drops empty values so a seeder that knows only an
+# origin cannot blank a pinned sha -- but that also made a human edit unable to
+# DELETE anything: clearing a note in the dashboard silently kept the old text.
+# An explicit sentinel separates "I have nothing to say about this field" (empty,
+# ignored) from "remove what is there" (this value, honoured).
+CLEAR = '__repoagent_clear__'
+
+
 def _merge(old: dict, new: dict) -> dict:
     """Field-wise merge that never silently drops a verified fact.
 
@@ -124,6 +132,9 @@ def _merge(old: dict, new: dict) -> dict:
     for k, v in new.items():
         if k in ('added_at', 'source'):
             continue  # provenance is first-write-wins
+        if v == CLEAR:
+            out[k] = None
+            continue
         if k in ('local', 'docs'):
             merged = dict(old.get(k) or {})
             for kk, vv in (v or {}).items():

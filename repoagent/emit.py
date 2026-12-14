@@ -101,9 +101,33 @@ def lint(body: str) -> list[str]:
     return problems
 
 
-def skill_name(card: dict) -> str:
-    base = (card.get('name') or card.get('origin') or 'unknown').rsplit('/', 1)[-1]
-    return re.sub(r'[^a-z0-9\-]+', '-', base.lower()).strip('-') or 'unknown'
+def _slug(s: str) -> str:
+    return re.sub(r'[^a-z0-9\-]+', '-', (s or '').lower()).strip('-')
+
+
+def skill_name(card: dict, corpus: list[dict] | None = None) -> str:
+    """The output directory name.
+
+    Qualified with the owner ONLY when another card in the corpus wants the same
+    name. Three cards called chai-lab (upstream, the Aurora fork, a personal
+    fork) all wrote <root>/chai-lab/SKILL.md and silently overwrote each other,
+    so the file on disk was whichever card emitted last -- in practice the
+    unpinned one, clobbering the fork actually used on Aurora. An agent reading
+    that skill got a real file describing the wrong repo, which is worse than a
+    missing one.
+    """
+    base = _slug((card.get('name') or card.get('origin') or 'unknown').rsplit('/', 1)[-1])
+    base = base or 'unknown'
+    if corpus:
+        same = [c for c in corpus
+                if _slug((c.get('name') or c.get('origin') or '').rsplit('/', 1)[-1]) == base]
+        if len(same) > 1:
+            origin = card.get('origin') or ''
+            parts = origin.split('/')
+            owner = parts[-2] if len(parts) >= 2 else ''
+            if owner:
+                return f'{_slug(owner)}-{base}'
+    return base
 
 
 def _yaml_scalar(v: str) -> str:
@@ -119,7 +143,7 @@ def _yaml_list(vals: list[str]) -> str:
     return '[' + ', '.join(_yaml_scalar(v) for v in vals) + ']'
 
 
-def frontmatter(card: dict, cfg=None) -> str:
+def frontmatter(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     plats = sorted(card.get('platforms') or {})
     systems = [p for p in plats if p != 'local'] or ['all']
     desc = (card.get('capability') or '').strip().replace('\n', ' ')
@@ -129,7 +153,7 @@ def frontmatter(card: dict, cfg=None) -> str:
     # only thing driving selection - keep it a capability sentence, not a title.
     lines = [
         '---',
-        f'name: {skill_name(card)}',
+        f'name: {skill_name(card, corpus)}',
         f'description: {_yaml_scalar(desc[:300])}',
         f'systems: {_yaml_list(systems)}',
     ]
@@ -175,6 +199,49 @@ def body(card: dict, cfg=None) -> str:
             out.append(f"- {len(lcl['other_checkouts'])} other checkout(s) of the same "
                        'upstream exist on this machine and are NOT canonical. Do not use them.')
     out.append('')
+
+    api = card.get('api') or {}
+    if api and not api.get('error'):
+        sha = (api.get('sha') or '')[:12]
+        out.append('## What you can call\n')
+        out.append(f"Read from the source tree at `{sha}`. This is the package's "
+                   'actual surface at that commit; it says nothing about whether '
+                   'the install recipe below works on any machine.\n')
+        if api.get('cli'):
+            out.append('**Command line:**\n')
+            for c in api['cli']:
+                out.append(f'- `{c}`')
+            out.append('')
+        for m in api.get('modules') or []:
+            funcs = m.get('functions') or []
+            classes = m.get('classes') or []
+            if not (funcs or classes):
+                continue
+            mod = m['path'].replace('/', '.').removesuffix('.py').removesuffix('.__init__')
+            out.append(f'**`{mod}`**\n')
+            for f in funcs:
+                out.append(f"- `{f['signature']}`")
+                if f.get('doc'):
+                    out.append(f"  - {f['doc']}")
+            for cl in classes:
+                doc = f" - {cl['doc']}" if cl.get('doc') else ''
+                out.append(f"- class `{cl['name']}`{doc}")
+                for meth in (cl.get('methods') or [])[:6]:
+                    out.append(f"  - `{meth}`")
+            out.append('')
+        if api.get('examples'):
+            out.append("**Usage, from the project's own README:**\n")
+            for ex in api['examples']:
+                out.append('```')
+                out.append(ex)
+                out.append('```')
+                out.append('')
+    elif card.get('origin', '').startswith('github.com/'):
+        out.append('## What you can call\n')
+        out.append('**Not extracted yet.** No function signatures have been read '
+                   'from this package\'s source, so this skill cannot tell you how '
+                   'to call it. Run `repoagent api '
+                   f"{card.get('key')}` to read them from the pinned commit.\n")
 
     if card.get('entry_points'):
         out.append('## Entry points\n')
@@ -246,6 +313,20 @@ def body(card: dict, cfg=None) -> str:
         out.append('## Unresolved\n')
         out.append(card['unresolved'] + '\n')
 
+    if card.get('skill_addendum'):
+        out.append('## Notes from the curator\n')
+        out.append(str(card['skill_addendum']).strip() + '\n')
+
+    rev = card.get('review') or {}
+    if rev.get('verdict') and rev['verdict'] != 'undecided':
+        out.append('## Curator verdict\n')
+        word = {'use': 'USE THIS', 'avoid': 'DO NOT USE',
+                'trial': 'TRIAL ONLY - not yet trusted'}.get(rev['verdict'],
+                                                             rev['verdict'].upper())
+        out.append(f"**{word}.** {rev.get('reason') or ''}".strip())
+        out.append(f"\n- Reviewed {rev.get('at', 'at an unrecorded time')} by a human, "
+                   'not by a tool. This is a judgement, not a verification.\n')
+
     out.append('## Provenance\n')
     out.append(f"- Card key: `{card.get('key')}`")
     out.append(f"- Seeded from: {card.get('source')}")
@@ -261,16 +342,17 @@ def body(card: dict, cfg=None) -> str:
     return parameterize('\n'.join(out), cfg)
 
 
-def render(card: dict, cfg=None) -> str:
-    return frontmatter(card, cfg) + '\n\n' + body(card, cfg)
+def render(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
+    return frontmatter(card, cfg, corpus) + '\n\n' + body(card, cfg)
 
 
-def write(cfg, card: dict, out_dir: Path | None = None) -> dict:
+def write(cfg, card: dict, out_dir: Path | None = None,
+          corpus: list[dict] | None = None) -> dict:
     root = Path(out_dir or cfg.skills_out_dir)
-    d = root / skill_name(card)
+    d = root / skill_name(card, corpus)
     d.mkdir(parents=True, exist_ok=True)
-    text = render(card, cfg)
+    text = render(card, cfg, corpus)
     problems = lint(text)
     (d / 'SKILL.md').write_text(text)
-    return {'path': str(d / 'SKILL.md'), 'skill': skill_name(card),
+    return {'path': str(d / 'SKILL.md'), 'skill': skill_name(card, corpus),
             'lint_problems': problems, 'bytes': len(text)}

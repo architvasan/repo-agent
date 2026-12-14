@@ -150,6 +150,18 @@ def new_card(kind: str, origin: str, name: str = '', **kw) -> dict:
         'subject_source': None,   # 'auto' | 'manual'; manual is sticky
         'subject_why': None,
         'subject_confidence': None,  # origin | firm | weak | none
+        # Callable surface read from source at a sha. Checkable, and SEPARATE
+        # from platform verification: knowing run_inference() exists says
+        # nothing about whether the Aurora recipe runs.
+        'api': None,
+        # Your verdict on whether this package should be used at all. Set from the
+        # dashboard; never inferred, because "nobody has judged it" and "judged
+        # and rejected" must stay distinguishable.
+        'review': None,          # {'verdict': use|avoid|trial|undecided, 'reason', 'at'}
+        # Free text appended to the emitted SKILL.md. Lives on the CARD, not in
+        # the .md: the file is regenerated on every emit, so an edit made to it
+        # directly would be silently discarded at the next drift run.
+        'skill_addendum': None,
         'capability': '',          # free text: what this does for you
         'task_phrasings': [],      # concrete phrasings it answers
         'entry_points': [],        # names in v1; AST-extracted signatures in v2

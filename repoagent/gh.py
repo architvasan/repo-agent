@@ -107,18 +107,16 @@ def read_file(cfg, repo: str, path: str, ref: str | None = None) -> str | None:
 
 def list_tree(cfg, repo: str, ref: str, prefix: str = '') -> list[str]:
     """Paths in the tree at a ref, optionally filtered by prefix."""
+    # `gh api --jq` emits newline-separated BARE STRINGS, not JSON, so _json
+    # raises and the paths vanish into an empty list. Same trap as head_sha's
+    # `--jq .default_branch`. Use _run and split.
     try:
-        rows = _json(cfg, ['api', f'repos/{repo}/git/trees/{ref}?recursive=1',
-                           '--jq', '.tree[] | select(.type=="blob") | .path'],
-                     timeout=90)
+        raw = _run(cfg, ['api', f'repos/{repo}/git/trees/{ref}?recursive=1',
+                         '--jq', '.tree[] | select(.type=="blob") | .path'],
+                   timeout=90)
     except GhError:
         return []
-    if rows is None:
-        out = []
-    elif isinstance(rows, list):
-        out = [str(x) for x in rows]
-    else:
-        out = [str(rows)]
+    out = [line.strip() for line in (raw or '').splitlines() if line.strip()]
     return [p for p in out if not prefix or p.startswith(prefix)]
 
 
