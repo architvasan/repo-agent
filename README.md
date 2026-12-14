@@ -58,6 +58,7 @@ serves both (verified against loam@develop `976e365`).
 | `servers [--scan-ports] [--validate]` | which HPC MCP servers are defined, which are up, with what allocation |
 | `servers-new <name> --queue --nodes --walltime --account --base-dir` | define a new server with its own allocation |
 | `install-platform [keys] [--dry-run] [--with-secrets]` | run a card's install recipe on a worker (**not** verification) |
+| `api [KEY] [--limit N] [--force]` | read real signatures from source at the card's sha |
 | `subjects [--classify] [--new KEY]` | library shelves by subject; classify cards into them |
 | `subject <key> <subject>` | set one card's shelf by hand (sticky) |
 | `tokens [--check]` | Obsidian token notes, and whether each card pointer resolves |
@@ -145,6 +146,40 @@ running allocation, and that disagreement is the thing worth seeing.
 because a loam config carries fields (`endpoint_id`, `worker_code_dir`, agent wiring)
 that are not ours to invent — and then runs it through loam's own loader, since a
 config that merely parses can still be wrong about the site.
+
+## What a skill actually tells an agent
+
+A card's `capability` is one sentence. That tells an agent what a package is FOR
+and nothing about how to call it, which leaves it to go read the repo — the exact
+work this corpus exists to remove. So `api` reads the real callable surface out of
+the source tree at the card's sha:
+
+```bash
+python3 -m repoagent api                      # cards with a sha, not yet read
+python3 -m repoagent api <key> --max-files 8  # one card, deeper
+python3 -m repoagent api <key> --show         # what is stored
+```
+
+It records public functions with full signatures and their first docstring line,
+classes with methods, `[project.scripts]` CLI entry points, and usage examples
+lifted from the project's own README. `emit` renders this as **What you can call**,
+stamped with the commit it was read at.
+
+Two properties matter:
+
+- **An API claim is NOT a platform verification.** Knowing `run_inference(fasta_file,
+  ..., num_diffn_timesteps=200, ...)` exists in the source says nothing about
+  whether the Aurora recipe runs. They are separate sections and must never merge.
+- **Callable count measures what was READ, not what is worth calling.** A large or
+  incidental repo scores high. That judgement is the use/trial/avoid verdict's job,
+  and it stays human.
+
+Where a commit was read but nothing public was found, the skill says so. Where
+nothing was read, it names the command instead of omitting the section — a silent
+gap reads as "this package has no API".
+
+Cost is about 7 GitHub API calls per card, and runs are resumable: a card already
+read is skipped unless you pass `--force`.
 
 ## Subjects
 
