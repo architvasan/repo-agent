@@ -2,6 +2,10 @@
 # software root. config.example.json is the committed template.
 config.json
 
+# Your editable copy of the taxonomy. subjects.example.json is the shipped
+# template; mirroring PaperAgent, which tracks only the example.
+subjects.json
+
 # Filled-in loam server configs. These carry the allocation account, the Globus
 # endpoint UUID and filesystem roots -- loam's own site-profile template says
 # "Never commit a filled-in profile: it holds your allocation and filesystem
