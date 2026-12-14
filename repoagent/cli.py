@@ -11,7 +11,8 @@ import json
 import sys
 from pathlib import Path
 
-from . import cards, install as install_mod, servers as servers_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
+from . import cards, install as install_mod, servers as servers_mod, \
+    subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
 from . import sources
 
 
@@ -269,6 +270,33 @@ def cmd_install_platform(cfg, a):
     return _out({'machine': a.machine, 'count': len(out), 'results': out})
 
 
+def cmd_subjects(cfg, a):
+    if a.new:
+        return _out(subjects_mod.add_subject(
+            cfg, a.new, label=a.label,
+            terms=[x.strip() for x in (a.terms or '').split(',') if x.strip()],
+            origins=[x.strip() for x in (a.origins or '').split(',') if x.strip()]))
+    if a.classify:
+        return _out(subjects_mod.assign(cfg, keys=a.keys or None,
+                                        dry_run=a.dry_run, force=a.force))
+    subs = subjects_mod.load(cfg)
+    sh = subjects_mod.shelves(cfg)
+    return _out({
+        'file': str(subjects_mod._path(cfg)),
+        'subjects': {k: {'label': v.get('label', k),
+                         'terms': len(v.get('terms') or []),
+                         'origins': len(v.get('origins') or []),
+                         'cards': len(sh.get(k, {}).get('cards') or [])}
+                     for k, v in subs.items()},
+        'unsorted': len(sh.get(subjects_mod.UNSORTED, {}).get('cards') or []),
+        'note': 'subjects organise the library; retrieval stays free-text',
+    })
+
+
+def cmd_subject(cfg, a):
+    return _out(subjects_mod.set_subject(cfg, a.key, a.subject))
+
+
 def cmd_tokens(cfg, a):
     """Show the vault wiring. Note NAMES and resolution STATUS only - never a value."""
     out = {'tokens_dir': str(tokens_mod.tokens_dir(cfg)),
@@ -461,6 +489,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help='read declared secret pointers from the Obsidian vault and '
                         'place them in a 0600 file on the machine (one transport)')
     s.set_defaults(fn=cmd_install_platform)
+
+    s = sub.add_parser('subjects', help='library shelves; classify cards into them')
+    s.add_argument('keys', nargs='*', help='limit --classify to these cards')
+    s.add_argument('--classify', action='store_true')
+    s.add_argument('--dry-run', action='store_true')
+    s.add_argument('--force', action='store_true',
+                   help='also overwrite subjects a human set (normally sticky)')
+    s.add_argument('--new', metavar='KEY', help='define a new subject')
+    s.add_argument('--label')
+    s.add_argument('--terms', help='comma-separated')
+    s.add_argument('--origins', help='comma-separated owner/name')
+    s.set_defaults(fn=cmd_subjects)
+
+    s = sub.add_parser('subject', help="set one card's subject (sticky)")
+    s.add_argument('key')
+    s.add_argument('subject')
+    s.set_defaults(fn=cmd_subject)
 
     s = sub.add_parser('tokens',
                        help='Obsidian token notes and whether card pointers resolve')

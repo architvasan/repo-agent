@@ -143,6 +143,13 @@ def new_card(kind: str, origin: str, name: str = '', **kw) -> dict:
         'url': f'https://{origin}' if origin.startswith('github.com') else '',
 
         # --- what it does (capability representation; no controlled vocabulary) ---
+        # Browsing axis only - retrieval never consults it. 'unsorted' is an
+        # honest answer, not a failure: 278 of 379 cards carry nothing but a
+        # name, and guessing them onto a shelf would be worse than saying so.
+        'subject': None,
+        'subject_source': None,   # 'auto' | 'manual'; manual is sticky
+        'subject_why': None,
+        'subject_confidence': None,  # origin | firm | weak | none
         'capability': '',          # free text: what this does for you
         'task_phrasings': [],      # concrete phrasings it answers
         'entry_points': [],        # names in v1; AST-extracted signatures in v2

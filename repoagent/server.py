@@ -11,7 +11,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import cards, drift, emit, hpcverify, retrieve, servers, store, usagelog
+from . import (cards, drift, emit, hpcverify, retrieve, servers, store,
+               subjects as subjects_mod, usagelog)
 
 PAGE = r'''<!doctype html><html><head><meta charset="utf-8">
 <title>RepoAgent</title><style>
@@ -48,6 +49,10 @@ a{color:#58a6ff}button{background:#21262d;border:1px solid #30363d;color:#e6edf3
 <span class="tab" data-v="pins">Pins</span>
 <span class="tab" data-v="verify">Verification</span>
 <span class="tab" data-v="machines">Machines</span>
+<select id="grp" title="how to group the shelves">
+<option value="subject">by subject</option>
+<option value="provenance">by provenance</option>
+</select>
 <input id="q" placeholder="task, e.g. rank binders by residence time">
 </header><main id="main">loading…</main>
 <div id="modal" onclick="if(event.target.id=='modal')close_()"><div id="box"></div></div>
@@ -62,6 +67,9 @@ function pills(c){let p=[];
  if(c.pinned_sha)p.push('<span class="pill ok">pinned sha</span>');
  else if(!c.unresolved)p.push('<span class="pill warn">unverified</span>');
  if(c.has_local)p.push('<span class="pill">local</span>');
+ if(c.subject_confidence==='weak')p.push('<span class="pill warn" title="'+
+   esc(c.subject_why||'')+'">shelf: 1 term only</span>');
+ if(c.subject_source==='manual')p.push('<span class="pill pin">shelf set by you</span>');
  (c.platforms||[]).forEach(x=>{const s=(c.platform_state||{})[x]||{};
    const cls={verified:'ok',partial:'warn',stale:'bad',unverified:'',legacy:'',declared:''}[s.state]||'';
    const mark={verified:' \u2713t'+s.tier,partial:' \u25d4t'+s.tier,stale:' stale',
@@ -69,7 +77,12 @@ function pills(c){let p=[];
    p.push('<span class="pill '+cls+'">'+esc(x)+mark+'</span>');});
  return p.join('');}
 function shelves(list){
- const g={};list.forEach(c=>{const k=c.shelf||'other';(g[k]=g[k]||[]).push(c)});
+ const mode=(document.getElementById('grp')||{}).value||'subject';
+ const g={};list.forEach(c=>{
+   const k = mode==='subject'
+     ? ((D.subject_labels||{})[c.subject] || c.subject || 'unsorted')
+     : (c.provenance||'other');
+   (g[k]=g[k]||[]).push(c)});
  return Object.keys(g).sort().map(k=>'<div class="shelf"><h2>'+esc(k)+' · '+g[k].length+
   '</h2><div class="row">'+g[k].map(c=>'<div class="card" onclick="open_(\''+c.key+'\')">'+
   '<div class="nm">'+esc(c.name)+'</div><div class="hk">'+esc(c.hook||'')+'</div>'+pills(c)+
@@ -148,6 +161,7 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
  t.classList.add('on');V=t.dataset.v;render();});
 document.getElementById('q').oninput=()=>{if(V==='library')render()};
+document.getElementById('grp').onchange=()=>{if(V==='library')render()};
 fetch('/api/data').then(r=>r.json()).then(d=>{D=d;render()});
 </script></body></html>'''
 
@@ -190,13 +204,17 @@ def _platform_state(c: dict) -> dict:
 def _summary(c: dict) -> dict:
     local = c.get('local') or {}
     kls = local.get('checkout_class')
-    shelf = ('unresolved' if c.get('unresolved')
+    provenance = ('unresolved' if c.get('unresolved')
              else 'pinned & verified' if c.get('pinned_sha')
              else 'local checkouts' if local.get('canonical_path')
              else f"from {c.get('source') or 'unknown'}")
     return {
         'key': c['key'], 'name': c.get('name'), 'origin': c.get('origin'),
-        'hook': cards.hook(c), 'shelf': shelf,
+        'hook': cards.hook(c), 'provenance': provenance,
+        'subject': c.get('subject') or subjects_mod.UNSORTED,
+        'subject_confidence': c.get('subject_confidence'),
+        'subject_why': c.get('subject_why'),
+        'subject_source': c.get('subject_source'),
         'drifted': bool(c.get('drifted')), 'archived': bool(c.get('archived')),
         'unresolved': bool(c.get('unresolved')), 'pinned_sha': c.get('pinned_sha'),
         'has_local': bool(local.get('canonical_path')), 'checkout_class': kls,
@@ -230,6 +248,8 @@ def make_handler(cfg):
                     'usage': usagelog.read(cfg, limit=200),
                     'board': drift.board(cfg),
                     'stats': store.stats(cfg),
+                    'subject_labels': {k: v.get('label', k) for k, v in
+                                       subjects_mod.load(cfg).items()},
                 }, default=str).encode(), 'application/json')
             if u.path == '/api/card':
                 key = (q.get('key') or [''])[0]
@@ -241,6 +261,12 @@ def make_handler(cfg):
                     'warnings': cards.serve_warnings(c, cfg.get('drift_ttl_days', 7)),
                     'skill': emit.render(c, cfg),
                 }, default=str).encode(), 'application/json')
+            if u.path == '/api/subjects':
+                sh = subjects_mod.shelves(cfg)
+                return self._send(json.dumps(
+                    {k: {'label': v['label'], 'count': len(v['cards'])}
+                     for k, v in sh.items()}, default=str).encode(),
+                    'application/json')
             if u.path == '/api/servers':
                 # scan_ports is off: probing 60 ports on every tab switch is
                 # slower than the page should ever be.

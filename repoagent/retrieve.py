@@ -124,6 +124,10 @@ def find(cfg, task: str, limit: int = 5, agent: str = 'unknown',
             'how': r['how'],
             'pinned_by': r.get('pinned_by'),
             'capability': r['card'].get('capability'),
+            # The shelf a human would find it on. Reported, never matched against:
+            # retrieval stays free-text so a task phrasing is not forced into a
+            # controlled vocabulary.
+            'subject': r['card'].get('subject'),
             'warnings': cards.serve_warnings(r['card'], cfg.get('drift_ttl_days', 7)),
         } for r in results],
         'escape_hatch': escape,
@@ -146,6 +150,7 @@ def serve(cfg, key: str, agent: str = 'unknown', task: str = '') -> dict:
         'ok': True,
         'key': key,
         'skill': emit.render(card, cfg),
+        'subject': card.get('subject'),
         'warnings': cards.serve_warnings(card, cfg.get('drift_ttl_days', 7)),
         'sha_served': card.get('pinned_sha') or card.get('head_sha'),
     }

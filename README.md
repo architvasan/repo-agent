@@ -58,6 +58,8 @@ serves both (verified against loam@develop `976e365`).
 | `servers [--scan-ports] [--validate]` | which HPC MCP servers are defined, which are up, with what allocation |
 | `servers-new <name> --queue --nodes --walltime --account --base-dir` | define a new server with its own allocation |
 | `install-platform [keys] [--dry-run] [--with-secrets]` | run a card's install recipe on a worker (**not** verification) |
+| `subjects [--classify] [--new KEY]` | library shelves by subject; classify cards into them |
+| `subject <key> <subject>` | set one card's shelf by hand (sticky) |
 | `tokens [--check]` | Obsidian token notes, and whether each card pointer resolves |
 | `batch-probe <key> --rows 5` | tier 3: a small real `run_batch` onto tiles |
 | `verify-platform [keys] --machine aurora --queue debug [--tier 2]` | smoke-test recipes through loam's hpc MCP server and stamp `verified_on` |
@@ -143,6 +145,41 @@ running allocation, and that disagreement is the thing worth seeing.
 because a loam config carries fields (`endpoint_id`, `worker_code_dir`, agent wiring)
 that are not ours to invent — and then runs it through loam's own loader, since a
 config that merely parses can still be wrong about the site.
+
+## Subjects
+
+The library is organised into shelves by subject, mirroring PaperAgent's
+one-folder-per-subject layout. Thirteen ship in `subjects.example.json`
+(copied to `subjects.json`, which is yours to edit):
+
+`structure_prediction`, `molecular_simulation`, `protein_design`,
+`protein_language_models`, `free_energy_kinetics`, `cheminformatics`,
+`ml_frameworks`, `workflow_hpc`, `agents_llm`, `knowledge_literature`,
+`data_storage`, `bioinformatics`, `structure_analysis`.
+
+Add your own:
+
+```bash
+python3 -m repoagent subjects --new kinetics_md --label "Kinetics & MD" \
+    --terms "residence time,k_off,milestoning" --origins "westpa/westpa"
+python3 -m repoagent subjects --classify
+```
+
+Three properties worth knowing:
+
+- **A subject is a browsing axis, never a retrieval key.** The design settled on
+  free-text capability and task phrasings so an agent never has to map a task into
+  a controlled vocabulary. `find` *reports* a card's subject and never matches on
+  it; changing the taxonomy cannot change what gets found.
+- **A subject you set by hand is sticky.** `subjects --classify` leaves it alone
+  unless you pass `--force`. (The same ownership rule the drift flags needed: a
+  re-seed's schema default once silently cleared four real findings.)
+- **`unsorted` is an honest answer.** 278 of 379 cards carry nothing but a name —
+  they came from the knowledge graph as bare `repo::` nodes — so there is nothing
+  to classify on until their docs are ingested. Guessing them onto the nearest
+  shelf would be worse than saying so. Assignments resting on a single keyword are
+  marked `weak` and flagged in the Library for review, because one term put
+  `fpocket` (a pocket finder) under molecular simulation.
 
 ## Secrets
 
