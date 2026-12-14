@@ -107,7 +107,7 @@ def build_script(card: dict, machine: str = 'aurora',
         '',
         'python -V',
         'echo "--- install starts ---"',
-        *run,
+        *[_idempotent(s) for s in run],
         'echo "--- install done ---"',
     ])
     return {'script': body, 'steps_run': len(run), 'held_back': held,
@@ -127,6 +127,36 @@ def _write_secrets_payload(env_body: str) -> str:
         f'p.write_text({env_body!r})\n'
         'print("secrets file written with mode %o" % (p.stat().st_mode & 0o777))\n'
     )
+
+
+CLONE_RE = re.compile(r'^\s*git\s+clone\s+(?P<flags>(?:-{1,2}\S+(?:\s+\S+)?\s+)*)'
+                      r'(?P<url>\S+)\s+(?P<dest>\S+)\s*$')
+
+
+def _idempotent(step: str) -> str:
+    """Make `git clone URL DEST` safe to re-run.
+
+    A failed install leaves DEST on disk, and the next attempt dies with
+    "fatal: destination path ... already exists and is not an empty directory"
+    (exit 128) before reaching the step that actually failed. Since the whole
+    point is to retry a recipe until it works -- and to re-verify it later -- an
+    install script that can only ever run once on a clean filesystem is useless,
+    and it forces a manual rm on a shared machine between attempts.
+
+    Existing checkouts are fetched, not reset: discarding local state under
+    someone's software directory is not this tool's call to make.
+    """
+    m = CLONE_RE.match(step)
+    if not m:
+        return step
+    url, dest, flags = m.group('url'), m.group('dest'), m.group('flags').strip()
+    clone = f'git clone {flags + " " if flags else ""}{url} {dest}'
+    return (f'if [ -d {dest}/.git ]; then\n'
+            f'  echo "already cloned: {dest} (fetching)"\n'
+            f'  git -C {dest} fetch --all --quiet || true\n'
+            f'else\n'
+            f'  {clone}\n'
+            f'fi')
 
 
 def _payload(script_path: str, script: str, timeout: int) -> str:
