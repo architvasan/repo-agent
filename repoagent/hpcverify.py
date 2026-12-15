@@ -83,6 +83,21 @@ except BaseException as exc:
     out["torch"] = "unavailable: %s" % type(exc).__name__
 with open("probe.json", "w") as fh:
     json.dump(out, fh, indent=1)
+
+# A card may declare its own check, and when it does that check is
+# AUTHORITATIVE: an import alone cannot verify it. openmm is the case that
+# forced this -- `import openmm` succeeds even when only the CPU and Reference
+# platforms were built, so a card could be stamped verified for an OpenMM with
+# no GPU backend at all. The real gate is testInstallation reporting OpenCL.
+_vc = {verify_cmd!r}
+_ve = {verify_expect!r}
+if _vc:
+    import subprocess
+    _r = subprocess.run(["bash", "-lc", _vc], capture_output=True, text=True, timeout=900)
+    _blob = (_r.stdout or "") + (_r.stderr or "")
+    out["verify_cmd"] = {{"cmd": _vc, "expect": _ve, "returncode": _r.returncode,
+                          "tail": (_r.stdout or "")[-1200:]}}
+    out["verify_cmd"]["expect_found"] = (_ve in _blob) if _ve else None
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
 ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
 # PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
@@ -97,6 +112,19 @@ ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
 # visible and is never silently upgraded to a clean pass.
 if ok:
     bad = []
+# The card's own check overrides the import result in BOTH directions: it can
+# fail a card whose imports all succeeded, and it must pass before anything
+# here claims verification.
+_vcr = out.get("verify_cmd")
+if _vcr:
+    if _vcr["returncode"] != 0:
+        sys.stderr.write("card verify_cmd failed (rc=%s): %s\\n"
+                         % (_vcr["returncode"], _vcr["cmd"]))
+        sys.exit(4)
+    if _vcr.get("expect_found") is False:
+        sys.stderr.write("card verify_cmd ran but %r was absent from its output\\n"
+                         % (_vcr["expect"],))
+        sys.exit(5)
 sys.exit(1 if bad else 0)
 '''
 
@@ -311,8 +339,13 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
     entry = (card.get('platforms') or {}).get(machine) or {}
     mods = modules or guess_modules(card, entry)
     sha = card.get('pinned_sha') or card.get('head_sha')
+    vc = entry.get('verify_cmd') or {}
+    if isinstance(vc, str):
+        vc = {'cmd': vc}
     script = PROBE_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods,
-                                   ld_path=_agent_ld_path(ctx))
+                                   ld_path=_agent_ld_path(ctx),
+                                   verify_cmd=vc.get('cmd') or '',
+                                   verify_expect=vc.get('expect') or '')
     path = probe_path(cfg, card)
     name = tool_name(card)
 
@@ -489,6 +522,21 @@ except BaseException as exc:
     out["torch"] = "unavailable: %s: %s" % (type(exc).__name__, exc)
 with open("probe.json", "w") as fh:
     json.dump(out, fh, indent=1)
+
+# A card may declare its own check, and when it does that check is
+# AUTHORITATIVE: an import alone cannot verify it. openmm is the case that
+# forced this -- `import openmm` succeeds even when only the CPU and Reference
+# platforms were built, so a card could be stamped verified for an OpenMM with
+# no GPU backend at all. The real gate is testInstallation reporting OpenCL.
+_vc = {verify_cmd!r}
+_ve = {verify_expect!r}
+if _vc:
+    import subprocess
+    _r = subprocess.run(["bash", "-lc", _vc], capture_output=True, text=True, timeout=900)
+    _blob = (_r.stdout or "") + (_r.stderr or "")
+    out["verify_cmd"] = {{"cmd": _vc, "expect": _ve, "returncode": _r.returncode,
+                          "tail": (_r.stdout or "")[-1200:]}}
+    out["verify_cmd"]["expect_found"] = (_ve in _blob) if _ve else None
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
 ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
 # PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
@@ -506,6 +554,19 @@ if ok:
 if bad:
     sys.stderr.write("imports failed: %s\\n" % bad)
     sys.exit(1)
+# The card's own check overrides the import result in BOTH directions: it can
+# fail a card whose imports all succeeded, and it must pass before anything
+# here claims verification.
+_vcr = out.get("verify_cmd")
+if _vcr:
+    if _vcr["returncode"] != 0:
+        sys.stderr.write("card verify_cmd failed (rc=%s): %s\\n"
+                         % (_vcr["returncode"], _vcr["cmd"]))
+        sys.exit(4)
+    if _vcr.get("expect_found") is False:
+        sys.stderr.write("card verify_cmd ran but %r was absent from its output\\n"
+                         % (_vcr["expect"],))
+        sys.exit(5)
 # Tier 3 claims PINNED-TILE execution. `ok` means only "exit 0 and probe.json
 # exists", so the tile assertion has to live here or the claim is unearned.
 if not out.get("xpu_available"):
@@ -589,7 +650,12 @@ def batch_probe(cfg, key: str, machine: str = 'aurora', rows: int = 5,
 
     # (Re)register with the tile-touching row script, so the batch runs a body
     # that actually allocates on xpu:0 rather than only importing.
-    script = BATCH_ROW_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods)
+    bvc = entry.get('verify_cmd') or {}
+    if isinstance(bvc, str):
+        bvc = {'cmd': bvc}
+    script = BATCH_ROW_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods,
+                                       verify_cmd=bvc.get('cmd') or '',
+                                       verify_expect=bvc.get('expect') or '')
     spath = probe_path(cfg, card).replace('.py', '_row.py')
     c.call('write_files', {'files': {spath: script}})
     reg_args = {
