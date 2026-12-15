@@ -81,9 +81,6 @@ try:
     out["xpu_device_count"] = int(xpu.device_count()) if xpu else 0
 except BaseException as exc:
     out["torch"] = "unavailable: %s" % type(exc).__name__
-with open("probe.json", "w") as fh:
-    json.dump(out, fh, indent=1)
-
 # A card may declare its own check, and when it does that check is
 # AUTHORITATIVE: an import alone cannot verify it. openmm is the case that
 # forced this -- `import openmm` succeeds even when only the CPU and Reference
@@ -93,11 +90,22 @@ _vc = {verify_cmd!r}
 _ve = {verify_expect!r}
 if _vc:
     import subprocess
-    _r = subprocess.run(["bash", "-lc", _vc], capture_output=True, text=True, timeout=900)
+    # `bash -c`, NOT `bash -lc`: a LOGIN shell re-reads the profile and rebuilds
+    # PATH, which throws away the venv this probe is running in. Measured on a
+    # node: `bash -lc "which python"` gave the frameworks module python (no
+    # openmm), while `bash -c` gave .../envs/openmm-sycl/bin/python (openmm 8.2).
+    # So the first openmm verify failed with rc=4 while the package imported
+    # fine in-process -- the check tested the wrong interpreter, not the build.
+    _env = dict(os.environ)
+    _env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + _env.get("PATH", "")
+    _r = subprocess.run(["bash", "-c", _vc], capture_output=True, text=True,
+                        timeout=900, env=_env)
     _blob = (_r.stdout or "") + (_r.stderr or "")
     out["verify_cmd"] = {{"cmd": _vc, "expect": _ve, "returncode": _r.returncode,
                           "tail": (_r.stdout or "")[-1200:]}}
     out["verify_cmd"]["expect_found"] = (_ve in _blob) if _ve else None
+with open("probe.json", "w") as fh:
+    json.dump(out, fh, indent=1)
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
 ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
 # PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
@@ -520,9 +528,6 @@ try:
         out["xpu_device_name"] = str(xpu.get_device_name(0))
 except BaseException as exc:
     out["torch"] = "unavailable: %s: %s" % (type(exc).__name__, exc)
-with open("probe.json", "w") as fh:
-    json.dump(out, fh, indent=1)
-
 # A card may declare its own check, and when it does that check is
 # AUTHORITATIVE: an import alone cannot verify it. openmm is the case that
 # forced this -- `import openmm` succeeds even when only the CPU and Reference
@@ -532,11 +537,22 @@ _vc = {verify_cmd!r}
 _ve = {verify_expect!r}
 if _vc:
     import subprocess
-    _r = subprocess.run(["bash", "-lc", _vc], capture_output=True, text=True, timeout=900)
+    # `bash -c`, NOT `bash -lc`: a LOGIN shell re-reads the profile and rebuilds
+    # PATH, which throws away the venv this probe is running in. Measured on a
+    # node: `bash -lc "which python"` gave the frameworks module python (no
+    # openmm), while `bash -c` gave .../envs/openmm-sycl/bin/python (openmm 8.2).
+    # So the first openmm verify failed with rc=4 while the package imported
+    # fine in-process -- the check tested the wrong interpreter, not the build.
+    _env = dict(os.environ)
+    _env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + _env.get("PATH", "")
+    _r = subprocess.run(["bash", "-c", _vc], capture_output=True, text=True,
+                        timeout=900, env=_env)
     _blob = (_r.stdout or "") + (_r.stderr or "")
     out["verify_cmd"] = {{"cmd": _vc, "expect": _ve, "returncode": _r.returncode,
                           "tail": (_r.stdout or "")[-1200:]}}
     out["verify_cmd"]["expect_found"] = (_ve in _blob) if _ve else None
+with open("probe.json", "w") as fh:
+    json.dump(out, fh, indent=1)
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
 ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
 # PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
