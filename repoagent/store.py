@@ -157,8 +157,17 @@ def _merge(old: dict, new: dict) -> dict:
                         # path exists: `reduce` asserted four import names for a
                         # C++ program with no Python module, and nothing could
                         # take them back.
-                        base[kk] = [] if isinstance(base.get(kk), list) else (
-                            '' if isinstance(base.get(kk), str) else None)
+                        #
+                        # Take the empty form from the SCHEMA, not from the value
+                        # being cleared. Typing off the current value cannot
+                        # restore a list that is presently None -- clearing
+                        # import_modules on a card that had never set it left None,
+                        # which reads as "nobody assessed this" when the point was
+                        # to record "assessed: there is no Python module".
+                        blank = _cards.platform_entry().get(kk, None)
+                        base[kk] = ([] if isinstance(blank, list)
+                                    else {} if isinstance(blank, dict)
+                                    else '' if isinstance(blank, str) else None)
                     elif vv not in (None, '', [], {}):
                         base[kk] = vv
                 merged[pname] = base
