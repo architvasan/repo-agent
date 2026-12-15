@@ -312,6 +312,14 @@ def body(card: dict, cfg=None) -> str:
                            + '\n>\n> The commands below are kept so the failure is '
                              'reproducible and so any later fix starts from them. Do not '
                              'spend a queue slot on them expecting them to work.\n')
+            # BEFORE the commands, not after: a reader who copies the block and
+            # stops has already lost if the cd came later.
+            if p.get('run_from'):
+                out.append(f"**Run these from `{p['run_from']}`.** "
+                           + (p.get('run_from_why') or
+                              'This tool resolves arguments relative to the working '
+                              'directory, so the same command fails elsewhere.')
+                           + '\n')
             if p.get('install'):
                 out.append('```bash\n' + '\n'.join(p['install']) + '\n```\n')
             out.extend(_weights_block(p.get('weights')))
