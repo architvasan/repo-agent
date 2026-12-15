@@ -344,6 +344,22 @@ def serve_warnings(card: dict, ttl_days: int = 7) -> list[str]:
     """Warnings that MUST reach the weak agent as prose. It will not infer
     caution from `drifted: true` (DESIGN.md -> Freshness)."""
     w = []
+    # First, and ahead of every machine check below, because all of those ask
+    # whether the tool RUNS and these two ask whether its answers mean anything.
+    # Kept HERE rather than in emit so the dashboard and the emitted skill cannot
+    # disagree: the skill used to hoist a do_not_use report that the dashboard
+    # never showed at all.
+    for r in (card.get('reviews') or []):
+        if r.get('verdict') == 'do_not_use' and r.get('author'):
+            txt = (r.get('text') or '').strip()
+            w.append(f"A USER REPORTS THIS DOES NOT WORK USABLY -- {r['author']}"
+                     + (f': "{txt}"' if txt else '')
+                     + '. See "What users report" below.')
+    for mach, pl in sorted((card.get('platforms') or {}).items()):
+        if (pl or {}).get('trust') == 'do_not_use':
+            why = (pl.get('trust_why') or '').strip()
+            w.append(f'DO NOT USE THE OUTPUT: on {mach} this tool installs and runs, '
+                     f'but its results are not usable.' + (f' {why}' if why else ''))
     if card.get('drifted'):
         w.append(
             f"DRIFT: upstream HEAD ({(card.get('head_sha') or '?')[:12]}) has moved past the "

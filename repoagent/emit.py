@@ -225,26 +225,6 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     if sup:
         # FIRST in the list: it decides whether to read the rest at all.
         warn = [sup] + list(warn)
-    # A person saying "I ran this and the output was garbage" outranks every
-    # machine check on this card, so it goes above them -- WITH the author's name,
-    # because a report you cannot attribute is a rumour and the reader deserves
-    # to judge the source.
-    for r in (card.get('reviews') or []):
-        if r.get('verdict') == 'do_not_use':
-            who, txt = r.get('author') or 'someone', (r.get('text') or '').strip()
-            warn = [f'A USER REPORTS THIS DOES NOT WORK USABLY -- {who}'
-                    + (f': "{txt}"' if txt else '') + '. See "What users report" below.'
-                    ] + list(warn)
-    # Above even that. Every other warning here is about whether the tool RUNS.
-    # This one is about whether its answers mean anything, and a tool that
-    # installs cleanly and returns noise is the more dangerous of the two --
-    # every mechanical check reports PASS.
-    for mach, pl in sorted((card.get('platforms') or {}).items()):
-        if (pl or {}).get('trust') == 'do_not_use':
-            why = (pl.get('trust_why') or '').strip()
-            warn = [f'DO NOT USE THE OUTPUT: on {mach} this tool installs and runs, '
-                    f'but its results are not usable.' + (f' {why}' if why else '')
-                    ] + list(warn)
     out: list[str] = []
 
     if warn:
