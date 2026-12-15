@@ -7,11 +7,12 @@ the page is rendered per request, so a reload picks up edits.
 from __future__ import annotations
 
 import json
+import pathlib
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (cards, drift, emit, hpcverify, retrieve, servers, store,
+from . import (cards, drift, emit, hpcverify, pack, retrieve, servers, store,
                subjects as subjects_mod, usagelog)
 
 PAGE = r'''<!doctype html><html><head><meta charset="utf-8">
@@ -428,6 +429,52 @@ def make_handler(cfg):
                     'warnings': cards.serve_warnings(c, cfg.get('drift_ttl_days', 7)),
                     'skill': emit.render(c, cfg),
                 }, default=str).encode(), 'application/json')
+            if u.path == '/api/pack':
+                # Build a skill pack and hand back the tarball itself, so a user
+                # can take a domain's tools away in one file. Same code path as
+                # tools/skillpack.py, so the download matches the CLI's output.
+                import tempfile
+                keys = [k for k in (q.get('key') or []) if k]
+                subject = (q.get('subject') or [''])[0]
+                tier_filter = [t for t in (q.get('tier') or []) if t]
+                machine = (q.get('machine') or ['aurora'])[0]
+                if subject and not keys:
+                    keys = [c['key'] for c in store.read_cards(cfg)
+                            if subject in (c.get('subjects') or [])]
+                if not keys:
+                    return self._send(
+                        b'{"error":"give at least one key= or a subject= that matches cards"}',
+                        'application/json')
+                if tier_filter:
+                    # Filter BEFORE building, so an excluded tool is absent from the
+                    # pack rather than present-but-unlisted.
+                    keys = [k for k in keys
+                            if (c := store.get(cfg, k))
+                            and pack.tier_of(c, machine) in tier_filter]
+                    if not keys:
+                        return self._send(
+                            json.dumps({'error': 'no card matched that tier',
+                                        'tiers': pack.ORDER}).encode(),
+                            'application/json')
+                name = subject or 'skills'
+                with tempfile.TemporaryDirectory() as td:
+                    r = pack.build(cfg, keys, pathlib.Path(td) / name, name=name,
+                                   machine=machine, tarball=True)
+                    blob = pathlib.Path(r['tarball']).read_bytes()
+                    # Take the name pack.build actually chose rather than
+                    # rebuilding it here, or the two drift apart.
+                    fname = pathlib.Path(r['tarball']).name
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/gzip')
+                self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
+                # The manifest rides along in headers so a caller sees what it got
+                # without unpacking: a pack short of what was asked for must say so.
+                self.send_header('X-Pack-Tools', str(r['tools']))
+                self.send_header('X-Pack-Tiers', json.dumps(r['by_tier']))
+                self.send_header('X-Pack-Missing', json.dumps(r['missing']))
+                self.send_header('Content-Length', str(len(blob)))
+                self.end_headers()
+                return self.wfile.write(blob)
             if u.path == '/api/apis':
                 corpus = store.read_cards(cfg)
                 rows = []

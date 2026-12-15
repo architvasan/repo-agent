@@ -1,155 +1,34 @@
-"""Assemble a downloadable skill pack for one domain.
+"""CLI over repoagent.pack: assemble a downloadable skill pack for one domain.
 
-The corpus emits one SKILL.md per card into a flat directory. A user who wants
-"the biophysics tools" needs a SUBSET, an index that says what each tool is and
-how far it was actually proven, and one file they can carry away. This builds
-that, and refuses to dress up an unproven tool as a usable one: the index states
-each tool's verification tier and whether its weights are on disk, because a pack
-that hides which entries are untested is worse than no pack.
+The logic lives in repoagent/pack.py so this CLI and the app's /api/pack
+endpoint build identical packs. See that module for what the tiers mean.
 """
-import argparse, json, pathlib, shutil, subprocess, sys
+import argparse, json, pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from repoagent import config, emit, store
-
-
-
-def describe(card: str | dict) -> str:
-    """One line saying what the tool IS.
-
-    Only 4 of 401 cards carry `summary`, so an index built on it alone leaves the
-    most useful column empty for 98% of the pack. `capability` covers 288, and a
-    README's first prose line covers more. The fallbacks are weaker -- some
-    capability text is install instructions rather than a description -- so this
-    never invents one: a card with no text gets an explicit marker, not a guess.
-    """
-    import re
-    for key in ('summary', 'capability'):
-        t = (card.get(key) or '').strip()
-        if t:
-            return ' '.join(t.split())
-    readme = ((card.get('docs') or {}).get('readme') or '')
-    for line in readme.splitlines():
-        line = line.strip()
-        # Skip headings, badges, images, HTML and link-only lines.
-        if (not line or line.startswith(('#', '!', '<', '|', '-', '*', '=', '>', '`'))
-                or line.startswith('[!') or len(line) < 40):
-            continue
-        return ' '.join(line.split())
-    return '_no description in the corpus_'
-
-def tier_of(card, machine='aurora'):
-    p = (card.get('platforms') or {}).get(machine) or {}
-    v = p.get('verified_on') or {}
-    w = p.get('weights') or {}
-    if p.get('blocked'):
-        return 'blocked'
-    # "Accounted for" is not the same as "has weights on disk". A tool that needs
-    # NO weights -- an MD engine, a structure analyser -- is fully accounted for
-    # the moment someone establishes that. Requiring `observed` for the top tier
-    # put openmm, hoomd-blue, meeko, interfacea, reduce, deepdrivewe-academy and
-    # promptsource in a tier captioned "weights unaccounted for", which is the
-    # opposite of what was recorded about them.
-    if v and (w.get('observed') or w.get('required') is False):
-        return 'ready'
-    if v:
-        return 'verified-weights-missing'
-    if p.get('reference_env'):
-        return 'reference-env'
-    if p.get('install'):
-        return 'recipe-only'
-    return 'name-only'
-
-
-ORDER = ['ready', 'verified-weights-missing', 'reference-env', 'recipe-only', 'blocked',
-         'name-only']
+from repoagent import config, pack
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--keys-file', required=True, help='JSON list of card keys')
-    ap.add_argument('--out', required=True)
-    ap.add_argument('--name', default='biophysics')
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--keys-file', required=True,
+                    help='JSON list of card keys to include')
+    ap.add_argument('--out', required=True, help='directory to write')
+    ap.add_argument('--name', default='skills', help='pack name, used in the index and archive')
     ap.add_argument('--machine', default='aurora')
     ap.add_argument('--no-tarball', action='store_true',
                     help='write the directory only; skip the archive')
     a = ap.parse_args()
 
-    cfg = config.load()
-    everything = store.read_cards(cfg)
-    keys = json.load(open(a.keys_file))
-    out = pathlib.Path(a.out).expanduser()
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
-
-    rows, missing = [], []
-    for k in keys:
-        c = store.get(cfg, k)
-        if not c:
-            missing.append(k); continue
-        r = emit.write(cfg, c, out_dir=out, corpus=everything)
-        p = (c.get('platforms') or {}).get(a.machine) or {}
-        w = p.get('weights') or {}
-        rows.append({
-            'key': k, 'name': c.get('name') or k, 'dir': pathlib.Path(r['path']).parent.name,
-            'tier': tier_of(c, a.machine), 'summary': describe(c),
-            'weights': ('on disk' if w.get('observed') else
-                        'needed, not staged' if w.get('required') is True else
-                        'none needed' if w.get('required') is False else 'not assessed'),
-            'imports': p.get('import_modules') or [],
-            'definitive': (c.get('preference') or {}).get('definitive_on_aurora'),
-            'lint': r['lint_problems'],
-        })
-
-    rows.sort(key=lambda r: (ORDER.index(r['tier']), r['name'].lower()))
-    byt = {}
-    for r in rows:
-        byt.setdefault(r['tier'], []).append(r)
-
-    idx = [f'# {a.name} skill pack\n',
-           f'{len(rows)} tools for `{a.machine}`. Generated by RepoAgent from the card corpus.\n',
-           '## How to use\n',
-           'Each directory holds one `SKILL.md`. Point your agent at this root '
-           '(for Claude Code, symlink the directories into `~/.claude/skills/`; '
-           'for loam, add the root to `skills_dirs`).\n',
-           '**Read the tier before you trust a tool.** These are not equivalent:\n',
-           '| tier | what it means |\n|---|---|\n'
-           '| `ready` | a real run on this machine passed AND its weights are accounted for -- either measured on disk, or established to need none |\n'
-           '| `verified-weights-missing` | a real run passed, but the weights are needed and NOT staged, or nobody has checked: a job can still fail at inference |\n'
-           '| `reference-env` | someone else has a working install; the recipe is a pointer, not a build |\n'
-           '| `recipe-only` | commands were generated and NEVER run; expect the first attempt to fail |\n'
-           '| `blocked` | known broken here; the commands are kept so the failure is reproducible |\n'
-           '| `name-only` | a name with no resolved repository |\n',
-           '\n**Several cards can describe the same tool.** Where one is established as the '
-           'version actually in use on this machine it is marked **USE THIS**, and the '
-           'alternatives _(superseded)_. That verdict comes from which fork the WORKING '
-           'environment contains, not from which repository looks canonical: the upstream of '
-           'a tool is frequently not the thing that runs here. An unmarked duplicate means '
-           'nobody has adjudicated it.\n']
-    for t in ORDER:
-        if t not in byt:
-            continue
-        idx.append(f'\n## {t} ({len(byt[t])})\n')
-        idx.append('| tool | weights | import | what it is |\n|---|---|---|---|\n')
-        for r in byt[t]:
-            imp = f"`{r['imports'][0]}`" if r['imports'] else '—'
-            summ = (r['summary'][:110] + '…') if len(r['summary']) > 110 else r['summary']
-            mark = {True: ' **USE THIS**', False: ' _(superseded)_'}.get(r['definitive'], '')
-            idx.append(f"| [{r['name']}]({r['dir']}/SKILL.md){mark} | {r['weights']} | {imp} | {summ} |\n")
-    if missing:
-        idx.append(f'\n## Not in the corpus ({len(missing)})\n\n'
-                   + '\n'.join(f'- `{m}`' for m in missing) + '\n')
-    (out / 'INDEX.md').write_text(''.join(idx))
-
-    tar = None
-    if not a.no_tarball:
-        tar = out.parent / f'{a.name}-skills.tar.gz'
-        subprocess.run(['tar', '-czf', str(tar), '-C', str(out.parent), out.name], check=True)
-    print(json.dumps({'out_dir': str(out), 'tarball': str(tar) if tar else None,
-                      'tools': len(rows), 'by_tier': {t: len(v) for t, v in byt.items()},
-                      'missing': missing,
-                      'lint_problems': [r['key'] for r in rows if r['lint']]}, indent=1))
+    keys = json.loads(pathlib.Path(a.keys_file).read_text())
+    if not isinstance(keys, list):
+        ap.error('--keys-file must hold a JSON list of card keys')
+    r = pack.build(config.load(), keys, a.out, name=a.name, machine=a.machine,
+                   tarball=not a.no_tarball)
+    print(json.dumps(r, indent=1))
+    # A key the corpus does not hold is a real problem for whoever asked for it.
+    return 1 if r['missing'] else 0
 
 
-main()
+if __name__ == '__main__':
+    raise SystemExit(main())
