@@ -85,7 +85,12 @@ def platform_entry(**kw) -> dict:
         'install': [],           # PORTABLE form: ${VARS}, emitted into skill bodies
         'install_literal': [],   # the form actually proven, with real paths
         'verified_on': None,     # structured; only a real run may write it
-        'blocked': '',           # known-broken here, and why; rendered BEFORE the recipe
+        'blocked': '',
+        # Why it is blocked, which is NOT the same fact as that it is blocked.
+        # 'failed'    -- it was run here and it failed; the text says how.
+        # 'not_tried' -- it was never run here. Saying 'does not install' about
+        #                this is a claim nobody earned.
+        'blocked_kind': 'failed',           # known-broken here, and why; rendered BEFORE the recipe
         'notes': '',
         'source': None,          # where the recipe was harvested from
         'weights': None,         # see weights_spec(); None means NOT YET ASSESSED
