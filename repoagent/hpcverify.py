@@ -326,6 +326,37 @@ def check_server(cfg, want_machine: str, want_queue: str | None,
             'queue': got_queue, 'problems': problems, 'tools': available}
 
 
+def _smoke_verify_cmd(c, smoke_dir: str) -> dict | None:
+    """Read back what the card's own check actually did, from the node.
+
+    The check runs inside the smoke probe and lands in its probe.json, but the
+    verification record written to the CARD was assembled from a separate
+    TIER2_CODE run that knows nothing about it. So a card could be stamped
+    verified by a verify_cmd without recording which check proved it -- the same
+    unauditable-verdict problem one level up. Returns None rather than raising:
+    a missing read must not fail a verification that already passed.
+    """
+    if not smoke_dir:
+        return None
+    code = (
+        'import glob, json, os\n'
+        # A SUCCESSFUL smoke run writes probe.json at the smoke root; only
+        # retries land in attempt_N/. Globbing the attempt dirs alone therefore
+        # found evidence for failures and missed it for passes -- exactly
+        # backwards. Prefer the root, fall back to the newest attempt.
+        f'root = {smoke_dir!r} + "/probe.json"\n'
+        f'hits = ([root] if os.path.exists(root) else []) + sorted('
+        f'glob.glob({smoke_dir!r} + "/attempt_*/probe.json"))\n'
+        'print(json.dumps((json.load(open(hits[0])).get("verify_cmd") or {}) if hits else {}))\n'
+    )
+    try:
+        res = c.call('run_code', {'code': code}) or {}
+        got = json.loads((res.get('stdout') or '{}').strip().splitlines()[-1])
+        return got or None
+    except (mcpclient.McpError, ValueError, IndexError, KeyError):
+        return None
+
+
 def _tool_json(c: mcpclient.Client, tool_dir: str) -> dict:
     """list_tools drops the `smoke` dict, so the host is only in tool.json."""
     try:
@@ -389,6 +420,10 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
         seconds=smoke.get('seconds'),
         evidence=(reg.get('dir') or '') + '/smoke',
     )
+    if (entry.get('verify_cmd') or {}):
+        vcr = _smoke_verify_cmd(c, (reg.get('dir') or '') + '/smoke')
+        if vcr:
+            record['verify_cmd'] = vcr
     out = {'key': card['key'], 'tool': name, 'version': reg.get('version'),
            'tested': reg.get('tested'), 'existing': reg.get('existing'),
            'modules': mods, 'venv_path': vp, 'verification': record}
@@ -406,6 +441,10 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
                     seconds=smoke.get('seconds'),
                     evidence=(reg.get('dir') or '') + '/smoke')
                 record['compute_node_probe'] = probe
+                if (entry.get('verify_cmd') or {}):
+                    vcr = _smoke_verify_cmd(c, (reg.get('dir') or '') + '/smoke')
+                    if vcr:
+                        record['verify_cmd'] = vcr
                 out['verification'] = record
             else:
                 out['tier2_error'] = (res.get('stderr') or '')[-400:]
