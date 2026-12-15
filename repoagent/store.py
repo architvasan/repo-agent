@@ -138,7 +138,13 @@ def _merge(old: dict, new: dict) -> dict:
         if k in ('local', 'docs'):
             merged = dict(old.get(k) or {})
             for kk, vv in (v or {}).items():
-                if vv not in (None, '', [], {}):
+                if vv == CLEAR:
+                    # CLEAR was honored only at the TOP level, so a false claim
+                    # stored INSIDE one of these blocks could not be retracted at
+                    # all: an empty value reads as "no change" and the wrong value
+                    # survived every attempt to remove it.
+                    merged.pop(kk, None)
+                elif vv not in (None, '', [], {}):
                     merged[kk] = vv
             out[k] = merged
         elif k == 'platforms':
@@ -146,7 +152,14 @@ def _merge(old: dict, new: dict) -> dict:
             for pname, pentry in (v or {}).items():
                 base = dict(merged.get(pname) or _cards.platform_entry())
                 for kk, vv in (pentry or {}).items():
-                    if vv not in (None, '', [], {}):
+                    if vv == CLEAR:
+                        # Retracting a per-machine claim is the whole reason this
+                        # path exists: `reduce` asserted four import names for a
+                        # C++ program with no Python module, and nothing could
+                        # take them back.
+                        base[kk] = [] if isinstance(base.get(kk), list) else (
+                            '' if isinstance(base.get(kk), str) else None)
+                    elif vv not in (None, '', [], {}):
                         base[kk] = vv
                 merged[pname] = base
             out[k] = merged
