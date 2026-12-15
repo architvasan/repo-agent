@@ -86,6 +86,13 @@ def platform_entry(**kw) -> dict:
         'install_literal': [],   # the form actually proven, with real paths
         'verified_on': None,     # structured; only a real run may write it
         'blocked': '',
+        # Whether the tool's OUTPUT can be trusted, which has nothing to do
+        # with whether it installs. A generator whose weights are half-trained
+        # installs perfectly and returns noise.
+        #   ''           -- nobody has judged the science.
+        #   'do_not_use' -- someone who knows says the output is not usable.
+        'trust': '',
+        'trust_why': '',
         # Why it is blocked, which is NOT the same fact as that it is blocked.
         # 'failed'    -- it was run here and it failed; the text says how.
         # 'not_tried' -- it was never run here. Saying 'does not install' about
