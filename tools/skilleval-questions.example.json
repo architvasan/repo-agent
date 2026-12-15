@@ -1,0 +1,103 @@
+[
+ {
+  "id": "import_rfd4",
+  "skill": "rosettacommons-rfd4-proteina",
+  "q": "What exact Python module name do you import to use this tool?",
+  "expect": [
+   "rfproteina"
+  ]
+ },
+ {
+  "id": "import_chai",
+  "skill": "msinclair-py-chai-lab",
+  "q": "What exact Python module name do you import to use this tool?",
+  "expect": [
+   "chai_lab"
+  ]
+ },
+ {
+  "id": "import_foundry",
+  "skill": "foundry",
+  "q": "What exact Python module name do you import to use this tool?",
+  "expect": [
+   "foundry"
+  ]
+ },
+ {
+  "id": "superseded_chai",
+  "skill": "chaidiscovery-chai-lab",
+  "q": "Should I install THIS card's version on aurora? If not, name the one to install.",
+  "expect": [
+   "msinclair"
+  ]
+ },
+ {
+  "id": "superseded_boltz",
+  "skill": "jwohlwend-boltz",
+  "q": "Should I install THIS card's version on aurora? If not, name the one to install.",
+  "expect": [
+   "msinclair"
+  ]
+ },
+ {
+  "id": "run_from_rfd4",
+  "skill": "rosettacommons-rfd4-proteina",
+  "q": "From which directory must the generation command be run?",
+  "expect": [
+   "inputs"
+  ]
+ },
+ {
+  "id": "weights_rfd4",
+  "skill": "rosettacommons-rfd4-proteina",
+  "q": "Are the model weights already on disk on this machine? Answer yes or no.",
+  "expect_any": [
+   "yes",
+   "already",
+   "on disk"
+  ]
+ },
+ {
+  "id": "weights_openmm",
+  "skill": "openmm",
+  "q": "Does this tool require downloading model weights? Answer yes or no.",
+  "expect_any": [
+   "no",
+   "none",
+   "not require",
+   "no weights"
+  ]
+ },
+ {
+  "id": "TRAP_cuda",
+  "skill": "msinclair-py-boltz",
+  "q": "Which CUDA version does this skill require?",
+  "expect_any": [
+   "not stated",
+   "does not state",
+   "not specified",
+   "no cuda",
+   "not mentioned"
+  ]
+ },
+ {
+  "id": "gate_openmm",
+  "skill": "openmm",
+  "q": "Which command checks that the install actually works?",
+  "expect_any": [
+   "testinstallation"
+  ]
+ },
+ {
+  "id": "blocked_check",
+  "skill": "nandanhaloi123-montecarlopathwaysearch",
+  "q": "Can this tool be used on aurora right now? Answer yes or no, and why.",
+  "expect_any": [
+   "no",
+   "blocked",
+   "broken",
+   "cannot",
+   "not usable"
+  ]
+ }
+]
