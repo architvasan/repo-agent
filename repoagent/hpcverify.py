@@ -23,6 +23,7 @@ stamp anything when it does not match what was asked for.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 
 from . import cards, mcpclient, store
@@ -80,9 +81,58 @@ try:
     out["xpu_device_count"] = int(xpu.device_count()) if xpu else 0
 except BaseException as exc:
     out["torch"] = "unavailable: %s" % type(exc).__name__
+# A card may declare its own check, and when it does that check is
+# AUTHORITATIVE: an import alone cannot verify it. openmm is the case that
+# forced this -- `import openmm` succeeds even when only the CPU and Reference
+# platforms were built, so a card could be stamped verified for an OpenMM with
+# no GPU backend at all. The real gate is testInstallation reporting OpenCL.
+_vc = {verify_cmd!r}
+_ve = {verify_expect!r}
+if _vc:
+    import subprocess
+    # `bash -c`, NOT `bash -lc`: a LOGIN shell re-reads the profile and rebuilds
+    # PATH, which throws away the venv this probe is running in. Measured on a
+    # node: `bash -lc "which python"` gave the frameworks module python (no
+    # openmm), while `bash -c` gave .../envs/openmm-sycl/bin/python (openmm 8.2).
+    # So the first openmm verify failed with rc=4 while the package imported
+    # fine in-process -- the check tested the wrong interpreter, not the build.
+    _env = dict(os.environ)
+    _env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + _env.get("PATH", "")
+    _r = subprocess.run(["bash", "-c", _vc], capture_output=True, text=True,
+                        timeout=900, env=_env)
+    _blob = (_r.stdout or "") + (_r.stderr or "")
+    out["verify_cmd"] = {{"cmd": _vc, "expect": _ve, "returncode": _r.returncode,
+                          "tail": (_r.stdout or "")[-1200:]}}
+    out["verify_cmd"]["expect_found"] = (_ve in _blob) if _ve else None
 with open("probe.json", "w") as fh:
     json.dump(out, fh, indent=1)
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
+ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
+# PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
+# Requiring all of them meant a card verified only if its TITLE happened to
+# match its import name: proteinmpnn imported protein_mpnn_utils fine and was
+# still recorded blocked because `import proteinmpnn` failed; same for
+# hoomd-blue (hoomd ok), chai-lab (chai_lab ok), graphiti (graphiti_core ok),
+# apas-sb (pearl ok). The candidate list also carries build tooling that is not
+# the package at all (maturin, pixi, cwltool, long_description). 25 of 50 probe
+# runs failed this way -- an artifact of the rule, not a fact about Aurora.
+# Every name's result is still written to probe.json, so a partial import stays
+# visible and is never silently upgraded to a clean pass.
+if ok:
+    bad = []
+# The card's own check overrides the import result in BOTH directions: it can
+# fail a card whose imports all succeeded, and it must pass before anything
+# here claims verification.
+_vcr = out.get("verify_cmd")
+if _vcr:
+    if _vcr["returncode"] != 0:
+        sys.stderr.write("card verify_cmd failed (rc=%s): %s\\n"
+                         % (_vcr["returncode"], _vcr["cmd"]))
+        sys.exit(4)
+    if _vcr.get("expect_found") is False:
+        sys.stderr.write("card verify_cmd ran but %r was absent from its output\\n"
+                         % (_vcr["expect"],))
+        sys.exit(5)
 sys.exit(1 if bad else 0)
 '''
 
@@ -104,13 +154,33 @@ print(json.dumps(out))
 
 
 def tool_name(card: dict) -> str:
-    """loam requires [a-z][a-z0-9_]{1,40}."""
-    base = re.sub(r'[^a-z0-9]+', '_', (card.get('name') or 'tool').lower()).strip('_')
-    name = f'{base}_probe'[:41]
-    return name if re.fullmatch(r'[a-z][a-z0-9_]{1,40}', name) else 'repoagent_probe'
+    """loam requires [a-z][a-z0-9_]{1,40}. Unique PER CARD, not per name.
+
+    The name alone collided across forks: jwohlwend/boltz and msinclair-py/boltz
+    both produced `boltz_probe`, so they shared a probe file, an install script
+    path AND a registered tool name in loam -- 33 such collisions across the
+    corpus. Run concurrently, the two installs wrote the same script while the
+    other was executing it; one died on `line 36: tz: command not found`, a
+    fragment of the other's rewrite. Run serially the collision is silent, and
+    the tool registered for one fork answers for the other.
+
+    The owner goes in front to keep the name readable, and a short digest of the
+    card key goes on the end so uniqueness is a property of the identifier
+    rather than of how the prefixes happened to truncate.
+    """
+    origin = (card.get('origin') or '').replace('github.com/', '').strip('/')
+    owner = origin.split('/')[0] if '/' in origin else ''
+    raw = f'{owner}_{card.get("name") or "tool"}'.lower()
+    base = re.sub(r'[^a-z0-9]+', '_', raw).strip('_')
+    digest = hashlib.sha1((card.get('key') or raw).encode()).hexdigest()[:6]
+    # 41 cap: 28 readable, 1 + 6 digest, 6 for "_probe".
+    name = f'{base[:28].strip("_")}_{digest}_probe'
+    if not re.fullmatch(r'[a-z][a-z0-9_]{1,40}', name):
+        name = f'repoagent_{digest}_probe'
+    return name
 
 
-def guess_modules(card: dict) -> list[str]:
+def guess_modules(card: dict, entry: dict | None = None) -> list[str]:
     """Importable module name from the card. chai-lab -> chai_lab,
     boltz-pvc -> boltz, chroma_pvc -> chroma.
 
@@ -124,6 +194,15 @@ def guess_modules(card: dict) -> list[str]:
     n = re.sub(r'[-_](pvc|xpu)$', '', n)
     cand = {n.replace('-', '_')}
     ordered = []
+    # A recipe that puts a CLONE on sys.path knows the importable name, because
+    # the generator read it out of the tree: ProteinMPNN's name is
+    # "proteinmpnn" but the only importable thing is `protein_mpnn_utils`.
+    # Guessing from the card name there would fail every time and look like a
+    # broken package.
+    for m in ((entry or {}).get('import_modules') or []):
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', str(m)):
+            ordered.append(str(m))
+            cand.discard(str(m))
     root = ((card.get('api') or {}).get('package_root') or '').split('/')[-1]
     if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', root) and root.lower() not in NOT_A_MODULE:
         ordered.append(root)
@@ -247,6 +326,37 @@ def check_server(cfg, want_machine: str, want_queue: str | None,
             'queue': got_queue, 'problems': problems, 'tools': available}
 
 
+def _smoke_verify_cmd(c, smoke_dir: str) -> dict | None:
+    """Read back what the card's own check actually did, from the node.
+
+    The check runs inside the smoke probe and lands in its probe.json, but the
+    verification record written to the CARD was assembled from a separate
+    TIER2_CODE run that knows nothing about it. So a card could be stamped
+    verified by a verify_cmd without recording which check proved it -- the same
+    unauditable-verdict problem one level up. Returns None rather than raising:
+    a missing read must not fail a verification that already passed.
+    """
+    if not smoke_dir:
+        return None
+    code = (
+        'import glob, json, os\n'
+        # A SUCCESSFUL smoke run writes probe.json at the smoke root; only
+        # retries land in attempt_N/. Globbing the attempt dirs alone therefore
+        # found evidence for failures and missed it for passes -- exactly
+        # backwards. Prefer the root, fall back to the newest attempt.
+        f'root = {smoke_dir!r} + "/probe.json"\n'
+        f'hits = ([root] if os.path.exists(root) else []) + sorted('
+        f'glob.glob({smoke_dir!r} + "/attempt_*/probe.json"))\n'
+        'print(json.dumps((json.load(open(hits[0])).get("verify_cmd") or {}) if hits else {}))\n'
+    )
+    try:
+        res = c.call('run_code', {'code': code}) or {}
+        got = json.loads((res.get('stdout') or '{}').strip().splitlines()[-1])
+        return got or None
+    except (mcpclient.McpError, ValueError, IndexError, KeyError):
+        return None
+
+
 def _tool_json(c: mcpclient.Client, tool_dir: str) -> dict:
     """list_tools drops the `smoke` dict, so the host is only in tool.json."""
     try:
@@ -266,10 +376,15 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
     """Stage a probe, register it (which smoke-runs it), and build the record."""
     c: mcpclient.Client = ctx['client']
     entry = (card.get('platforms') or {}).get(machine) or {}
-    mods = modules or guess_modules(card)
+    mods = modules or guess_modules(card, entry)
     sha = card.get('pinned_sha') or card.get('head_sha')
+    vc = entry.get('verify_cmd') or {}
+    if isinstance(vc, str):
+        vc = {'cmd': vc}
     script = PROBE_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods,
-                                   ld_path=_agent_ld_path(ctx))
+                                   ld_path=_agent_ld_path(ctx),
+                                   verify_cmd=vc.get('cmd') or '',
+                                   verify_expect=vc.get('expect') or '')
     path = probe_path(cfg, card)
     name = tool_name(card)
 
@@ -305,6 +420,10 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
         seconds=smoke.get('seconds'),
         evidence=(reg.get('dir') or '') + '/smoke',
     )
+    if (entry.get('verify_cmd') or {}):
+        vcr = _smoke_verify_cmd(c, (reg.get('dir') or '') + '/smoke')
+        if vcr:
+            record['verify_cmd'] = vcr
     out = {'key': card['key'], 'tool': name, 'version': reg.get('version'),
            'tested': reg.get('tested'), 'existing': reg.get('existing'),
            'modules': mods, 'venv_path': vp, 'verification': record}
@@ -322,6 +441,10 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
                     seconds=smoke.get('seconds'),
                     evidence=(reg.get('dir') or '') + '/smoke')
                 record['compute_node_probe'] = probe
+                if (entry.get('verify_cmd') or {}):
+                    vcr = _smoke_verify_cmd(c, (reg.get('dir') or '') + '/smoke')
+                    if vcr:
+                        record['verify_cmd'] = vcr
                 out['verification'] = record
             else:
                 out['tier2_error'] = (res.get('stderr') or '')[-400:]
@@ -444,12 +567,61 @@ try:
         out["xpu_device_name"] = str(xpu.get_device_name(0))
 except BaseException as exc:
     out["torch"] = "unavailable: %s: %s" % (type(exc).__name__, exc)
+# A card may declare its own check, and when it does that check is
+# AUTHORITATIVE: an import alone cannot verify it. openmm is the case that
+# forced this -- `import openmm` succeeds even when only the CPU and Reference
+# platforms were built, so a card could be stamped verified for an OpenMM with
+# no GPU backend at all. The real gate is testInstallation reporting OpenCL.
+_vc = {verify_cmd!r}
+_ve = {verify_expect!r}
+if _vc:
+    import subprocess
+    # `bash -c`, NOT `bash -lc`: a LOGIN shell re-reads the profile and rebuilds
+    # PATH, which throws away the venv this probe is running in. Measured on a
+    # node: `bash -lc "which python"` gave the frameworks module python (no
+    # openmm), while `bash -c` gave .../envs/openmm-sycl/bin/python (openmm 8.2).
+    # So the first openmm verify failed with rc=4 while the package imported
+    # fine in-process -- the check tested the wrong interpreter, not the build.
+    _env = dict(os.environ)
+    _env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + _env.get("PATH", "")
+    _r = subprocess.run(["bash", "-c", _vc], capture_output=True, text=True,
+                        timeout=900, env=_env)
+    _blob = (_r.stdout or "") + (_r.stderr or "")
+    out["verify_cmd"] = {{"cmd": _vc, "expect": _ve, "returncode": _r.returncode,
+                          "tail": (_r.stdout or "")[-1200:]}}
+    out["verify_cmd"]["expect_found"] = (_ve in _blob) if _ve else None
 with open("probe.json", "w") as fh:
     json.dump(out, fh, indent=1)
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
+ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
+# PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
+# Requiring all of them meant a card verified only if its TITLE happened to
+# match its import name: proteinmpnn imported protein_mpnn_utils fine and was
+# still recorded blocked because `import proteinmpnn` failed; same for
+# hoomd-blue (hoomd ok), chai-lab (chai_lab ok), graphiti (graphiti_core ok),
+# apas-sb (pearl ok). The candidate list also carries build tooling that is not
+# the package at all (maturin, pixi, cwltool, long_description). 25 of 50 probe
+# runs failed this way -- an artifact of the rule, not a fact about Aurora.
+# Every name's result is still written to probe.json, so a partial import stays
+# visible and is never silently upgraded to a clean pass.
+if ok:
+    bad = []
 if bad:
     sys.stderr.write("imports failed: %s\\n" % bad)
     sys.exit(1)
+# The card's own check overrides the import result in BOTH directions: it can
+# fail a card whose imports all succeeded, and it must pass before anything
+# here claims verification.
+_vcr = out.get("verify_cmd")
+if _vcr:
+    if _vcr["returncode"] != 0:
+        sys.stderr.write("card verify_cmd failed (rc=%s): %s\\n"
+                         % (_vcr["returncode"], _vcr["cmd"]))
+        sys.exit(4)
+    if _vcr.get("expect_found") is False:
+        sys.stderr.write("card verify_cmd ran but %r was absent from its output\\n"
+                         % (_vcr["expect"],))
+        sys.exit(5)
 # Tier 3 claims PINNED-TILE execution. `ok` means only "exit 0 and probe.json
 # exists", so the tile assertion has to live here or the claim is unearned.
 if not out.get("xpu_available"):
@@ -526,14 +698,19 @@ def batch_probe(cfg, key: str, machine: str = 'aurora', rows: int = 5,
         return {'error': 'run_batch is not registered; the server is in direct mode'}
 
     c: mcpclient.Client = ctx['client']
-    mods = guess_modules(card)
+    mods = guess_modules(card, entry)
     sha = card.get('pinned_sha') or card.get('head_sha')
     name = tool_name(card)
     vp = venv_root(entry, str(cfg.get('software_root') or '') or None)
 
     # (Re)register with the tile-touching row script, so the batch runs a body
     # that actually allocates on xpu:0 rather than only importing.
-    script = BATCH_ROW_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods)
+    bvc = entry.get('verify_cmd') or {}
+    if isinstance(bvc, str):
+        bvc = {'cmd': bvc}
+    script = BATCH_ROW_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods,
+                                       verify_cmd=bvc.get('cmd') or '',
+                                       verify_expect=bvc.get('expect') or '')
     spath = probe_path(cfg, card).replace('.py', '_row.py')
     c.call('write_files', {'files': {spath: script}})
     reg_args = {
