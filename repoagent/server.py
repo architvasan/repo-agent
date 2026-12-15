@@ -56,10 +56,52 @@ a{color:#58a6ff}button{background:#21262d;border:1px solid #30363d;color:#e6edf3
 <option value="provenance">by provenance</option>
 </select>
 <input id="q" placeholder="task, e.g. rank binders by residence time">
+<span id="packwrap" title="download this shelf's tools as a skill pack">
+<select id="packtier">
+<option value="ready">ready only</option>
+<option value="">every tier</option>
+</select>
+<button id="packbtn" onclick="getpack()">Download skills</button>
+</span>
 </header><main id="main">loading…</main>
 <div id="modal" onclick="if(event.target.id=='modal')close_()"><div id="box"></div></div>
 <script>
 let D={cards:[],usage:[],board:{},stats:{}}, V='library';
+
+function getpack(){
+  // Pack whatever the current filter shows, so the button means the same thing
+  // as the screen. Sending keys explicitly -- rather than only a subject -- keeps
+  // a search-narrowed shelf packable.
+  const keys = visible_keys();
+  if(!keys.length){ alert('No tools on screen to pack.'); return; }
+  const tier = document.getElementById('packtier').value;
+  const qs = keys.map(k=>'key='+encodeURIComponent(k)).join('&')
+           + (tier ? '&tier='+encodeURIComponent(tier) : '')
+           + '&subject='+encodeURIComponent(pack_name());
+  const b = document.getElementById('packbtn');
+  b.disabled = true; b.textContent = 'Building…';
+  // Fetch rather than navigate, so a no-match reply is shown instead of
+  // dumping a JSON error into a blank tab.
+  fetch('/api/pack?'+qs).then(async r=>{
+    const ct = r.headers.get('Content-Type')||'';
+    if(!ct.includes('gzip')){ alert((await r.json()).error || 'pack failed'); return; }
+    const miss = JSON.parse(r.headers.get('X-Pack-Missing')||'[]');
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (r.headers.get('Content-Disposition')||'').split('filename="')[1]
+                 ?.replace('"','') || 'skills.tar.gz';
+    a.click(); URL.revokeObjectURL(a.href);
+    const n = r.headers.get('X-Pack-Tools');
+    const tiers = r.headers.get('X-Pack-Tiers');
+    // Say what was left out: a pack short of the shelf must not look complete.
+    alert(n+' tool(s) packed '+tiers
+          + (keys.length-Number(n) ? '\n\n'+(keys.length-Number(n))
+             +' of '+keys.length+' on screen were excluded by the tier filter.' : '')
+          + (miss.length ? '\n\nNot in the corpus: '+miss.join(', ') : ''));
+  }).catch(e=>alert('pack failed: '+e))
+   .finally(()=>{ b.disabled=false; b.textContent='Download skills'; });
+}
 const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function pills(c){let p=[];
  if(c.preference_count)p.push('<span class="pill pin">pinned</span>');
@@ -91,9 +133,27 @@ function shelves(list){
   '</h2><div class="row">'+g[k].map(c=>'<div class="card" onclick="open_(\''+c.key+'\')">'+
   '<div class="nm">'+esc(c.name)+'</div><div class="hk">'+esc(c.hook||'')+'</div>'+pills(c)+
   '</div>').join('')+'</div></div>').join('');}
+function current_list(){
+  // The SAME filter render() applies to the library view, factored out so the
+  // pack button cannot drift from what is on screen.
+  const q=document.getElementById('q').value.trim().toLowerCase();
+  let l=D.cards;
+  if(q)l=l.filter(c=>(c.name+' '+(c.hook||'')+' '+c.key).toLowerCase().includes(q));
+  return l;
+}
+function visible_keys(){ return current_list().map(c=>c.key); }
+function pack_name(){
+  // Name the pack after the shelf when every visible card shares one subject,
+  // else after the search, else just 'skills'.
+  const l=current_list(), subs=new Set(l.map(c=>c.subject||'unsorted'));
+  if(subs.size===1) return [...subs][0];
+  const q=document.getElementById('q').value.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-');
+  return q || 'skills';
+}
 function render(){const m=document.getElementById('main');
- if(V==='library'){const q=document.getElementById('q').value.trim().toLowerCase();
-  let l=D.cards;if(q)l=l.filter(c=>(c.name+' '+(c.hook||'')+' '+c.key).toLowerCase().includes(q));
+ document.getElementById('packwrap').style.display = (V==='library') ? '' : 'none';
+ if(V==='library'){
+  let l=current_list();
   m.innerHTML='<div class="muted">'+D.stats.total+' cards · '+D.stats.pinned+
    ' pinned · '+D.stats.drifted+' drifted · '+(D.stats.with_local||0)+
    ' with a local checkout</div>'+shelves(l);}
