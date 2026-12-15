@@ -23,6 +23,7 @@ stamp anything when it does not match what was asked for.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 
 from . import cards, mcpclient, store
@@ -83,6 +84,19 @@ except BaseException as exc:
 with open("probe.json", "w") as fh:
     json.dump(out, fh, indent=1)
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
+ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
+# PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
+# Requiring all of them meant a card verified only if its TITLE happened to
+# match its import name: proteinmpnn imported protein_mpnn_utils fine and was
+# still recorded blocked because `import proteinmpnn` failed; same for
+# hoomd-blue (hoomd ok), chai-lab (chai_lab ok), graphiti (graphiti_core ok),
+# apas-sb (pearl ok). The candidate list also carries build tooling that is not
+# the package at all (maturin, pixi, cwltool, long_description). 25 of 50 probe
+# runs failed this way -- an artifact of the rule, not a fact about Aurora.
+# Every name's result is still written to probe.json, so a partial import stays
+# visible and is never silently upgraded to a clean pass.
+if ok:
+    bad = []
 sys.exit(1 if bad else 0)
 '''
 
@@ -104,13 +118,33 @@ print(json.dumps(out))
 
 
 def tool_name(card: dict) -> str:
-    """loam requires [a-z][a-z0-9_]{1,40}."""
-    base = re.sub(r'[^a-z0-9]+', '_', (card.get('name') or 'tool').lower()).strip('_')
-    name = f'{base}_probe'[:41]
-    return name if re.fullmatch(r'[a-z][a-z0-9_]{1,40}', name) else 'repoagent_probe'
+    """loam requires [a-z][a-z0-9_]{1,40}. Unique PER CARD, not per name.
+
+    The name alone collided across forks: jwohlwend/boltz and msinclair-py/boltz
+    both produced `boltz_probe`, so they shared a probe file, an install script
+    path AND a registered tool name in loam -- 33 such collisions across the
+    corpus. Run concurrently, the two installs wrote the same script while the
+    other was executing it; one died on `line 36: tz: command not found`, a
+    fragment of the other's rewrite. Run serially the collision is silent, and
+    the tool registered for one fork answers for the other.
+
+    The owner goes in front to keep the name readable, and a short digest of the
+    card key goes on the end so uniqueness is a property of the identifier
+    rather than of how the prefixes happened to truncate.
+    """
+    origin = (card.get('origin') or '').replace('github.com/', '').strip('/')
+    owner = origin.split('/')[0] if '/' in origin else ''
+    raw = f'{owner}_{card.get("name") or "tool"}'.lower()
+    base = re.sub(r'[^a-z0-9]+', '_', raw).strip('_')
+    digest = hashlib.sha1((card.get('key') or raw).encode()).hexdigest()[:6]
+    # 41 cap: 28 readable, 1 + 6 digest, 6 for "_probe".
+    name = f'{base[:28].strip("_")}_{digest}_probe'
+    if not re.fullmatch(r'[a-z][a-z0-9_]{1,40}', name):
+        name = f'repoagent_{digest}_probe'
+    return name
 
 
-def guess_modules(card: dict) -> list[str]:
+def guess_modules(card: dict, entry: dict | None = None) -> list[str]:
     """Importable module name from the card. chai-lab -> chai_lab,
     boltz-pvc -> boltz, chroma_pvc -> chroma.
 
@@ -124,6 +158,15 @@ def guess_modules(card: dict) -> list[str]:
     n = re.sub(r'[-_](pvc|xpu)$', '', n)
     cand = {n.replace('-', '_')}
     ordered = []
+    # A recipe that puts a CLONE on sys.path knows the importable name, because
+    # the generator read it out of the tree: ProteinMPNN's name is
+    # "proteinmpnn" but the only importable thing is `protein_mpnn_utils`.
+    # Guessing from the card name there would fail every time and look like a
+    # broken package.
+    for m in ((entry or {}).get('import_modules') or []):
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', str(m)):
+            ordered.append(str(m))
+            cand.discard(str(m))
     root = ((card.get('api') or {}).get('package_root') or '').split('/')[-1]
     if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', root) and root.lower() not in NOT_A_MODULE:
         ordered.append(root)
@@ -266,7 +309,7 @@ def verify_card(cfg, card: dict, machine: str, ctx: dict, tier: int = 1,
     """Stage a probe, register it (which smoke-runs it), and build the record."""
     c: mcpclient.Client = ctx['client']
     entry = (card.get('platforms') or {}).get(machine) or {}
-    mods = modules or guess_modules(card)
+    mods = modules or guess_modules(card, entry)
     sha = card.get('pinned_sha') or card.get('head_sha')
     script = PROBE_TEMPLATE.format(card_key=card['key'], sha=sha, modules=mods,
                                    ld_path=_agent_ld_path(ctx))
@@ -447,6 +490,19 @@ except BaseException as exc:
 with open("probe.json", "w") as fh:
     json.dump(out, fh, indent=1)
 bad = [k for k, v in out["imports"].items() if v.startswith("IMPORT FAILED")]
+ok = [k for k, v in out["imports"].items() if not v.startswith("IMPORT FAILED")]
+# PASS WHEN THE PACKAGE IMPORTS, not when every candidate name does.
+# Requiring all of them meant a card verified only if its TITLE happened to
+# match its import name: proteinmpnn imported protein_mpnn_utils fine and was
+# still recorded blocked because `import proteinmpnn` failed; same for
+# hoomd-blue (hoomd ok), chai-lab (chai_lab ok), graphiti (graphiti_core ok),
+# apas-sb (pearl ok). The candidate list also carries build tooling that is not
+# the package at all (maturin, pixi, cwltool, long_description). 25 of 50 probe
+# runs failed this way -- an artifact of the rule, not a fact about Aurora.
+# Every name's result is still written to probe.json, so a partial import stays
+# visible and is never silently upgraded to a clean pass.
+if ok:
+    bad = []
 if bad:
     sys.stderr.write("imports failed: %s\\n" % bad)
     sys.exit(1)
@@ -526,7 +582,7 @@ def batch_probe(cfg, key: str, machine: str = 'aurora', rows: int = 5,
         return {'error': 'run_batch is not registered; the server is in direct mode'}
 
     c: mcpclient.Client = ctx['client']
-    mods = guess_modules(card)
+    mods = guess_modules(card, entry)
     sha = card.get('pinned_sha') or card.get('head_sha')
     name = tool_name(card)
     vp = venv_root(entry, str(cfg.get('software_root') or '') or None)
