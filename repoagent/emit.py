@@ -165,9 +165,66 @@ def frontmatter(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     return '\n'.join(lines)
 
 
-def body(card: dict, cfg=None) -> str:
+def _superseded_warning(card: dict, corpus: list[dict] | None) -> str:
+    """Warn, AT THE TOP, that this card is not the version in use.
+
+    The verdict was already on the card -- but only as prose in `notes`, which
+    rendered at line 142 of chai-lab's SKILL.md, long after the install block an
+    agent copies. The pack's INDEX.md marks it, yet nothing stops an agent from
+    opening a skill directory straight off the filesystem and never seeing the
+    index at all.
+
+    Returns '' unless some platform says definitive is False, so a card nobody
+    has adjudicated stays silent rather than implying a verdict exists.
+    """
+    pref = card.get('preference') or {}
+    losing = [k[len('definitive_on_'):] for k, v in pref.items()
+              if k.startswith('definitive_on_') and v is False]
+    if not losing:
+        return ''
+    winners = []
+    for m in losing:
+        for other in (corpus or []):
+            if other.get('key') == card.get('key'):
+                continue
+            if (other.get('preference') or {}).get(f'definitive_on_{m}') is True:
+                # Same tool, different fork: match on the repository's last path
+                # segment, which is what survives a fork.
+                a = (card.get('origin') or card.get('name') or '').rstrip('/').split('/')[-1]
+                b = (other.get('origin') or other.get('name') or '').rstrip('/').split('/')[-1]
+                if a.lower() == b.lower() or a.lower() in b.lower() or b.lower() in a.lower():
+                    # Name it the way the pack does. Both chai cards are NAMED
+                    # 'chai-lab', so a display name identifies nothing; skill_name
+                    # qualifies duplicates with the owner, which is also the
+                    # directory the agent must open.
+                    winners.append((m, skill_name(other, corpus)))
+    if winners:
+        # One clause per machine, listing every card judged definitive there.
+        # 'bindcraft' matches both BindCraft2-Aurora and FreeBindCraft-Aurora, and
+        # repeating the machine once per match read as a stutter.
+        by_machine: dict[str, list[str]] = {}
+        for m, w in winners:
+            if w not in by_machine.setdefault(m, []):
+                by_machine[m].append(w)
+        parts = []
+        for m, ws in by_machine.items():
+            which = ws[0] if len(ws) == 1 else ' or '.join(f'`{x}`' for x in ws)
+            parts.append(f'on {m} install ' +
+                         (f'`{which}`' if len(ws) == 1 else which) + ' instead')
+        return ('NOT THE VERSION IN USE: ' + '; '.join(parts) +
+                '. This card is kept for provenance.')
+    return ('NOT THE VERSION IN USE on ' + ', '.join(losing) +
+            ': another card was judged definitive there. Check the pack INDEX.md '
+            'or the corpus before installing this one.')
+
+
+def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     ttl = (cfg.get('drift_ttl_days') if cfg else 7) or 7
     warn = cards.serve_warnings(card, ttl)
+    sup = _superseded_warning(card, corpus)
+    if sup:
+        # FIRST in the list: it decides whether to read the rest at all.
+        warn = [sup] + list(warn)
     out: list[str] = []
 
     if warn:
@@ -419,7 +476,7 @@ def _weights_block(w: dict | None) -> list[str]:
     return out
 
 def render(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
-    return frontmatter(card, cfg, corpus) + '\n\n' + body(card, cfg)
+    return frontmatter(card, cfg, corpus) + '\n\n' + body(card, cfg, corpus)
 
 
 def write(cfg, card: dict, out_dir: Path | None = None,
