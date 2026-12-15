@@ -185,6 +185,28 @@ function open_(k){fetch('/api/card?key='+encodeURIComponent(k)).then(r=>r.json()
      esc((c.review||{}).reason||'')+'</textarea></p>'+
    '<p><button onclick="save_review(\''+c.key+'\')">Save verdict</button> '+
     '<span class="muted">A judgement, not a verification. Appears in the emitted skill.</span></p>'+
+  '<h3>User reviews <span class="muted">(reports from people who ran it)</span></h3>'+
+   ((c.reviews||[]).length
+     ? (c.reviews||[]).map(r=>
+         '<p style="margin:4px 0;border-left:3px solid '+
+         (r.verdict==='do_not_use'?'#c00':r.verdict==='caveat'?'#c80':'#090')+
+         ';padding-left:8px"><b>'+esc(r.verdict||'')+'</b> &mdash; '+esc(r.author||'')+
+         (r.at?' <span class="muted">('+esc(String(r.at).slice(0,10))+')</span>':'')+
+         (r.machine?' <span class="muted">on '+esc(r.machine)+'</span>':'')+
+         (r.used_for?' <span class="muted">for '+esc(r.used_for)+'</span>':'')+
+         (r.text?'<br>'+esc(r.text):'')+'</p>').join('')
+     : '<p class="muted">No user has reported on this tool yet.</p>')+
+   '<p><input id="rv_author" placeholder="your name - required" style="width:30%"> '+
+    '<input id="rv_machine" placeholder="machine (e.g. aurora)" style="width:28%"> '+
+    '<input id="rv_for" placeholder="what you used it for" style="width:36%"></p>'+
+   '<p>'+['worked','caveat','do_not_use'].map(v=>
+     '<label style="margin-right:12px"><input type="radio" name="uverdict" value="'+v+'"'+
+     (v==='worked'?' checked':'')+'> '+v+'</label>').join('')+'</p>'+
+   '<p><textarea id="rv_text" rows="2" style="width:100%" placeholder="what happened when you '+
+    'ran it - this is shown in the skill"></textarea></p>'+
+   '<p><button onclick="save_user_review(\''+c.key+'\')">Add review</button> '+
+    '<span class="muted">Adds to the list above; it never replaces anyone else\'s. '+
+    'A do_not_use report is shown at the TOP of the emitted skill.</span></p>'+
   '<h3>Capability (one sentence, used for retrieval)</h3>'+
    '<p><textarea id="ed_cap" rows="2" style="width:100%">'+esc(c.capability||'')+'</textarea> '+
     '<button onclick="save_field(\''+c.key+'\',\'capability\',\'ed_cap\')">Save</button></p>'+
@@ -241,6 +263,16 @@ function save_subject(k){post_('/api/card/subject',
 function save_review(k){const v=document.querySelector('input[name=verdict]:checked');
   post_('/api/card/review',{key:k,verdict:v?v.value:'undecided',
     reason:document.getElementById('ed_reason').value});}
+function save_user_review(k){
+  const v=document.querySelector('input[name=uverdict]:checked');
+  const a=document.getElementById('rv_author').value.trim();
+  if(!a){alert('A review needs your name. An unattributed report is a rumour.');return;}
+  post_('/api/card/user-review',{key:k,author:a,verdict:v?v.value:'worked',
+    text:document.getElementById('rv_text').value,
+    used_for:document.getElementById('rv_for').value,
+    machine:document.getElementById('rv_machine').value},
+    ()=>{document.getElementById('rv_text').value='';
+         document.getElementById('rv_for').value='';});}
 function save_field(k,f,id){post_('/api/card/edit',
   {key:k,field:f,value:document.getElementById(id).value});}
 function close_(){document.getElementById('modal').style.display='none';}
@@ -369,6 +401,21 @@ def make_handler(cfg):
                     patch['review'] = {'verdict': verdict,
                                        'reason': (payload.get('reason') or '').strip(),
                                        'at': now}
+            elif u.path == '/api/card/user-review':
+                # Distinct from /api/card/review, which is the CURATOR's single
+                # verdict. This one is a report from somebody who ran the tool,
+                # it is attributed, and many of them accumulate.
+                try:
+                    rev = cards.user_review(
+                        author=payload.get('author') or '',
+                        verdict=payload.get('verdict') or '',
+                        text=payload.get('text') or '',
+                        used_for=payload.get('used_for') or '',
+                        machine=payload.get('machine') or '')
+                except ValueError as e:
+                    return self._send(json.dumps(
+                        {'ok': False, 'error': str(e)}).encode(), 'application/json')
+                patch['reviews'] = [rev]      # store._merge APPENDS this key
             elif u.path == '/api/card/edit':
                 field = payload.get('field')
                 if field not in ('capability', 'skill_addendum'):

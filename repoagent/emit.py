@@ -225,6 +225,16 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     if sup:
         # FIRST in the list: it decides whether to read the rest at all.
         warn = [sup] + list(warn)
+    # A person saying "I ran this and the output was garbage" outranks every
+    # machine check on this card, so it goes above them -- WITH the author's name,
+    # because a report you cannot attribute is a rumour and the reader deserves
+    # to judge the source.
+    for r in (card.get('reviews') or []):
+        if r.get('verdict') == 'do_not_use':
+            who, txt = r.get('author') or 'someone', (r.get('text') or '').strip()
+            warn = [f'A USER REPORTS THIS DOES NOT WORK USABLY -- {who}'
+                    + (f': "{txt}"' if txt else '') + '. See "What users report" below.'
+                    ] + list(warn)
     # Above even that. Every other warning here is about whether the tool RUNS.
     # This one is about whether its answers mean anything, and a tool that
     # installs cleanly and returns noise is the more dangerous of the two --
@@ -242,6 +252,28 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
         for w in warn:
             out.append(f'- **{w}**')
         out.append('')
+
+    revs = [r for r in (card.get('reviews') or []) if r.get('author')]
+    if revs:
+        out.append('## What users report\n')
+        out.append('These are REPORTS FROM PEOPLE, not measurements by this system. '
+                   'They are not averaged: one credible "this returns garbage" is not '
+                   'cancelled by four "it installed fine".\n')
+        ICON = {'worked': 'WORKED', 'caveat': 'WORKED, WITH A CAVEAT',
+                'do_not_use': 'DO NOT USE'}
+        for r in sorted(revs, key=lambda x: x.get('at') or ''):
+            bits = [f"**{ICON.get(r.get('verdict'), r.get('verdict'))}** -- "
+                    f"{r['author']}"]
+            if r.get('at'):
+                bits.append(f" ({r['at'][:10]})")
+            if r.get('machine'):
+                bits.append(f" on {r['machine']}")
+            if r.get('used_for'):
+                bits.append(f", used for {r['used_for']}")
+            out.append(''.join(bits))
+            if r.get('text'):
+                out.append(f"  > {r['text']}")
+            out.append('')
 
     origin = card.get('origin') or ''
     out.append('## What this is\n')
