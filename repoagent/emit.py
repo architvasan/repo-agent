@@ -218,6 +218,34 @@ def _superseded_warning(card: dict, corpus: list[dict] | None) -> str:
             'or the corpus before installing this one.')
 
 
+
+def _root_exports(block, cfg) -> list[str]:
+    """The export lines a command block needs before it will run.
+
+    The recipes are stored in a PORTABLE form, spelled ${REPOAGENT_SOFTWARE_ROOT}
+    so a card is not welded to one machine. Nothing ever told the reader to define
+    it. 41 of the pack's skills referenced the variable and ZERO defined it, so a
+    copied block died on `REPOAGENT_SOFTWARE_ROOT: unbound variable` -- which is
+    exactly what happened when a model was finally given a shell and asked to
+    follow a card: it failed on its first command and spent the rest of its budget
+    guessing at the filesystem.
+    """
+    if not cfg:
+        return []
+    text = '\n'.join(block if isinstance(block, list) else [str(block)])
+    out = []
+    for var, key in (('software_root_var', 'software_root'),
+                     ('project_root_var', 'project_root')):
+        name = cfg.get(var) or ('REPOAGENT_SOFTWARE_ROOT' if var == 'software_root_var'
+                                else 'PROJECT_ROOT')
+        val = (cfg.get(key) or '').rstrip('/')
+        if val and ('${' + name + '}') in text:
+            # A sentinel: body() parameterizes the whole document at the end,
+            # which would rewrite this literal path straight back into
+            # ${NAME} and leave `export NAME=${NAME}`, assigning nothing.
+            out.append(f'export {name}=@@ROOTVAL:{name}@@')
+    return out
+
 def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     ttl = (cfg.get('drift_ttl_days') if cfg else 7) or 7
     warn = cards.serve_warnings(card, ttl)
@@ -429,7 +457,15 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                               'directory, so the same command fails elsewhere.')
                            + '\n')
             if p.get('install'):
-                out.append('```bash\n' + '\n'.join(p['install']) + '\n```\n')
+                # Prepend the export, or the first line of this block fails.
+                ex = _root_exports(p['install'], cfg)
+                out.append('```bash\n' + '\n'.join(ex + list(p['install'])) + '\n```\n')
+                if ex:
+                    out.append('The `export` line above is part of the recipe, not '
+                               'decoration: the commands spell their paths with '
+                               '`${...}` so this card is not welded to one machine, '
+                               'and without it the very first command fails with '
+                               '`unbound variable`.\n')
             out.extend(_weights_block(p.get('weights')))
             if p.get('notes'):
                 out.append(p['notes'] + '\n')
@@ -465,7 +501,16 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
         out.append(f"- Found via {prov['paper_count']} paper(s) in the knowledge graph; "
                    f"first evidence: {prov.get('evidence')}")
     out.append('')
-    return parameterize('\n'.join(out), cfg)
+    text = parameterize('\n'.join(out), cfg)
+    # Now put the real paths into the export lines, after parameterize can no
+    # longer undo them.
+    for var, key in (('software_root_var', 'software_root'),
+                     ('project_root_var', 'project_root')):
+        name = (cfg or {}).get(var) or ('REPOAGENT_SOFTWARE_ROOT'
+                                        if var == 'software_root_var' else 'PROJECT_ROOT')
+        val = ((cfg or {}).get(key) or '').rstrip('/')
+        text = text.replace(f'@@ROOTVAL:{name}@@', val)
+    return text
 
 
 
