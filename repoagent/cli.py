@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import api as api_mod, campaigns as campaigns_mod, cards, install as install_mod, servers as servers_mod, \
     subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
+from . import gaps as gaps_mod
 from . import sources
 
 
@@ -146,6 +147,79 @@ def cmd_docs(cfg, a):
 def cmd_find(cfg, a):
     return _out(retrieve.find(cfg, a.task, limit=a.limit, agent=a.agent,
                               allow_live=not a.no_live))
+
+
+def cmd_gap(cfg, a):
+    """Request a tool for a missing capability, propose one, or record an install.
+
+    The constructors in gaps.py refuse an unattributed request, a candidate with
+    no origin, an install with no evidence and a rejection with no reason. Those
+    refusals are the feature, so they are reported as plain messages: a
+    traceback reads like the tool broke, when it is the tool working.
+    """
+    try:
+        return _cmd_gap(cfg, a)
+    except ValueError as e:
+        raise SystemExit(f'refused: {e}')
+
+
+def _cmd_gap(cfg, a):
+    if a.action == 'list':
+        rows = gaps_mod.read_requests(cfg)
+        if a.json:
+            return _out({'requests': rows, 'summary': gaps_mod.summarize(rows)})
+        s = gaps_mod.summarize(rows)
+        print(f"{s['total']} requests: " +
+              ', '.join(f'{k}={v}' for k, v in sorted(s['by_state'].items())))
+        for r in rows:
+            mark = {'requested': ' ', 'candidate': '?', 'installed': '+',
+                    'rejected': 'x', 'installing': '~'}.get(r['state'], ' ')
+            print(f"  [{mark}] {r['capability']:22} {r['state']:10} by {r['requester']}")
+            if r.get('candidate'):
+                ok = (r.get('installed') or {}).get('succeeded')
+                state = 'installed' if ok else ('install FAILED' if ok is False else 'proposed')
+                print(f"        {r['candidate']['origin']} ({state})")
+        if s['unknown_vocabulary']:
+            print('\n  capabilities outside the known vocabulary (grow it deliberately): '
+                  + ', '.join(s['unknown_vocabulary']))
+        return 0
+    if a.action == 'request':
+        req = gaps_mod.request(a.capability, a.by, prompt=a.prompt or '',
+                               why=a.why or '', machine=a.machine)
+        gaps_mod.upsert(cfg, req)
+        print(f"recorded: {req['capability']} requested by {req['requester']}")
+        print('  nothing is installed and no repository is proposed; '
+              'those are separate records.')
+        return 0
+    if a.action == 'propose':
+        rows = gaps_mod.read_requests(cfg)
+        match = [r for r in rows if r['capability'] == a.capability
+                 and (not a.by or r['requester'] == a.by)]
+        if not match:
+            raise SystemExit(f'no request for {a.capability!r}; `gap request` it first, '
+                             'so the record says who needs it')
+        req = gaps_mod.propose(match[0], a.origin, by=a.by or match[0]['requester'],
+                               rationale=a.why or '')
+        gaps_mod.upsert(cfg, req)
+        print(f"candidate for {a.capability}: {a.origin}")
+        print('  ' + req['candidate']['promote_blocked_because'])
+        return 0
+    if a.action == 'installed':
+        rows = gaps_mod.read_requests(cfg)
+        match = [r for r in rows if r['capability'] == a.capability and r.get('candidate')]
+        if not match:
+            raise SystemExit(f'no candidate for {a.capability!r}: propose a repository '
+                             'first, or the install record names nothing')
+        req = gaps_mod.record_install(match[0], by=a.by or 'unknown', machine=a.machine,
+                                      key=a.key or '', import_module=a.module or '',
+                                      evidence=a.evidence or '',
+                                      succeeded=not a.failed, detail=a.why or '')
+        gaps_mod.upsert(cfg, req)
+        print(f"install recorded for {a.capability}: "
+              f"{'succeeded' if not a.failed else 'FAILED'}")
+        print('  ' + req['installed']['note'])
+        return 0
+    raise SystemExit(f'unknown action {a.action!r}')
 
 
 def cmd_serve(cfg, a):
@@ -469,6 +543,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--agent', default='unknown')
     s.add_argument('--no-live', action='store_true')
     s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser('gap', help='request/propose/record a tool for a missing capability')
+    s.add_argument('action', choices=['list', 'request', 'propose', 'installed'])
+    s.add_argument('capability', nargs='?', default='')
+    s.add_argument('--by', default='', help='who is asking or acting (required to request)')
+    s.add_argument('--origin', default='', help='repository, for propose')
+    s.add_argument('--prompt', default='', help='the prompt that exposed the gap')
+    s.add_argument('--why', default='', help='rationale, or failure detail')
+    s.add_argument('--evidence', default='', help='log path or job id, for installed')
+    s.add_argument('--module', default='', help='import name the install produced')
+    s.add_argument('--key', default='', help='card key, once one exists')
+    s.add_argument('--machine', default='aurora')
+    s.add_argument('--failed', action='store_true', help='the install was ATTEMPTED and failed')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_gap)
 
     s = sub.add_parser('serve', help='hand one card to an agent (and log it)')
     s.add_argument('key')
