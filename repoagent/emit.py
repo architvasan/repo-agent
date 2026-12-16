@@ -225,6 +225,16 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     if sup:
         # FIRST in the list: it decides whether to read the rest at all.
         warn = [sup] + list(warn)
+    # Above even that. Every other warning here is about whether the tool RUNS.
+    # This one is about whether its answers mean anything, and a tool that
+    # installs cleanly and returns noise is the more dangerous of the two --
+    # every mechanical check reports PASS.
+    for mach, pl in sorted((card.get('platforms') or {}).items()):
+        if (pl or {}).get('trust') == 'do_not_use':
+            why = (pl.get('trust_why') or '').strip()
+            warn = [f'DO NOT USE THE OUTPUT: on {mach} this tool installs and runs, '
+                    f'but its results are not usable.' + (f' {why}' if why else '')
+                    ] + list(warn)
     out: list[str] = []
 
     if warn:

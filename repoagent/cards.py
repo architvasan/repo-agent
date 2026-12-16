@@ -103,6 +103,13 @@ def platform_entry(**kw) -> dict:
         # field so the two claims can never be mistaken for each other.
         'reference_env': None,   # {path, python, packages, observed_at, note}
         'blocked': '',           # known-broken here, and why; rendered BEFORE the recipe
+        # Whether the tool's OUTPUT can be trusted, which has nothing to do
+        # with whether it installs. A generator whose weights are half-trained
+        # installs perfectly and returns noise.
+        #   ''           -- nobody has judged the science.
+        #   'do_not_use' -- someone who knows says the output is not usable.
+        'trust': '',
+        'trust_why': '',
         # Why it is blocked, which is NOT the same fact as that it is blocked.
         # 'failed'    -- it was run here and it failed; the text says how.
         # 'not_tried' -- it was never run here. Saying 'does not install' about
