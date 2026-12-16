@@ -245,6 +245,14 @@ def new_card(kind: str, origin: str, name: str = '', **kw) -> dict:
         # dashboard; never inferred, because "nobody has judged it" and "judged
         # and rejected" must stay distinguishable.
         'review': None,          # {'verdict': use|avoid|trial|undecided, 'reason', 'at'}
+        # Reports from PEOPLE WHO RAN IT, many, each attributed. A different kind
+        # of claim from everything else on this card: `verified_on` is a
+        # measurement, `review` is the curator's verdict, and this is somebody's
+        # experience. Experience catches what neither of the others can -- that a
+        # model installs perfectly and returns garbage, that a flag is needed
+        # nobody documented, that it works but takes 40x longer than you expect.
+        # APPENDS on merge: a second reviewer must never overwrite the first.
+        'reviews': [],
         # Free text appended to the emitted SKILL.md. Lives on the CARD, not in
         # the .md: the file is regenerated on every emit, so an edit made to it
         # directly would be silently discarded at the next drift run.
@@ -394,6 +402,22 @@ def serve_warnings(card: dict, ttl_days: int = 7) -> list[str]:
     """Warnings that MUST reach the weak agent as prose. It will not infer
     caution from `drifted: true` (DESIGN.md -> Freshness)."""
     w = []
+    # First, and ahead of every machine check below, because all of those ask
+    # whether the tool RUNS and these two ask whether its answers mean anything.
+    # Kept HERE rather than in emit so the dashboard and the emitted skill cannot
+    # disagree: the skill used to hoist a do_not_use report that the dashboard
+    # never showed at all.
+    for r in (card.get('reviews') or []):
+        if r.get('verdict') == 'do_not_use' and r.get('author'):
+            txt = (r.get('text') or '').strip()
+            w.append(f"A USER REPORTS THIS DOES NOT WORK USABLY -- {r['author']}"
+                     + (f': "{txt}"' if txt else '')
+                     + '. See "What users report" below.')
+    for mach, pl in sorted((card.get('platforms') or {}).items()):
+        if (pl or {}).get('trust') == 'do_not_use':
+            why = (pl.get('trust_why') or '').strip()
+            w.append(f'DO NOT USE THE OUTPUT: on {mach} this tool installs and runs, '
+                     f'but its results are not usable.' + (f' {why}' if why else ''))
     if card.get('drifted'):
         w.append(
             f"DRIFT: upstream HEAD ({(card.get('head_sha') or '?')[:12]}) has moved past the "
@@ -440,3 +464,26 @@ def serve_warnings(card: dict, ttl_days: int = 7) -> list[str]:
         w.append(f'LOCAL DIVERGENCE: the checkout on disk differs from upstream ({div}). '
                  'Signatures here describe the local checkout, which is what runs.')
     return w
+
+
+def user_review(author: str, verdict: str, text: str = '', used_for: str = '',
+                machine: str = '', at: str = '') -> dict:
+    """One person's report of actually using the tool.
+
+    `verdict` is deliberately coarse -- worked / caveat / do_not_use -- because a
+    5-star scale invites an average, and averaging these is wrong: one credible
+    "this returns garbage" is not cancelled by four "installed fine".
+    """
+    VERDICTS = ('worked', 'caveat', 'do_not_use')
+    if verdict not in VERDICTS:
+        raise ValueError(f'verdict must be one of {VERDICTS}, got {verdict!r}')
+    if not (author or '').strip():
+        raise ValueError('a review needs an author: an unattributed report is a rumour')
+    return {
+        'author': author.strip(),
+        'verdict': verdict,
+        'text': (text or '').strip(),
+        'used_for': (used_for or '').strip(),   # what they ran it FOR
+        'machine': (machine or '').strip(),
+        'at': at or now(),
+    }

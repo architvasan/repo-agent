@@ -225,16 +225,6 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     if sup:
         # FIRST in the list: it decides whether to read the rest at all.
         warn = [sup] + list(warn)
-    # Above even that. Every other warning here is about whether the tool RUNS.
-    # This one is about whether its answers mean anything, and a tool that
-    # installs cleanly and returns noise is the more dangerous of the two --
-    # every mechanical check reports PASS.
-    for mach, pl in sorted((card.get('platforms') or {}).items()):
-        if (pl or {}).get('trust') == 'do_not_use':
-            why = (pl.get('trust_why') or '').strip()
-            warn = [f'DO NOT USE THE OUTPUT: on {mach} this tool installs and runs, '
-                    f'but its results are not usable.' + (f' {why}' if why else '')
-                    ] + list(warn)
     out: list[str] = []
 
     if warn:
@@ -242,6 +232,28 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
         for w in warn:
             out.append(f'- **{w}**')
         out.append('')
+
+    revs = [r for r in (card.get('reviews') or []) if r.get('author')]
+    if revs:
+        out.append('## What users report\n')
+        out.append('These are REPORTS FROM PEOPLE, not measurements by this system. '
+                   'They are not averaged: one credible "this returns garbage" is not '
+                   'cancelled by four "it installed fine".\n')
+        ICON = {'worked': 'WORKED', 'caveat': 'WORKED, WITH A CAVEAT',
+                'do_not_use': 'DO NOT USE'}
+        for r in sorted(revs, key=lambda x: x.get('at') or ''):
+            bits = [f"**{ICON.get(r.get('verdict'), r.get('verdict'))}** -- "
+                    f"{r['author']}"]
+            if r.get('at'):
+                bits.append(f" ({r['at'][:10]})")
+            if r.get('machine'):
+                bits.append(f" on {r['machine']}")
+            if r.get('used_for'):
+                bits.append(f", used for {r['used_for']}")
+            out.append(''.join(bits))
+            if r.get('text'):
+                out.append(f"  > {r['text']}")
+            out.append('')
 
     origin = card.get('origin') or ''
     out.append('## What this is\n')

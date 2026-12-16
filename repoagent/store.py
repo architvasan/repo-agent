@@ -135,6 +135,17 @@ def _merge(old: dict, new: dict) -> dict:
         if v == CLEAR:
             out[k] = None
             continue
+        if k == 'reviews':
+            # APPEND, never replace. Every other field here is last-write-wins,
+            # which for reviews would mean the second person to file one silently
+            # deletes the first -- and the one most likely to be overwritten is
+            # the oldest, which is usually the one that found the problem.
+            # Dedupe on (author, at) so a repeated write is idempotent but two
+            # genuine reviews from the same person at different times both stand.
+            seen = {(r.get('author'), r.get('at')) for r in (old.get(k) or [])}
+            out[k] = list(old.get(k) or []) + [
+                r for r in (v or []) if (r.get('author'), r.get('at')) not in seen]
+            continue
         if k in ('local', 'docs'):
             merged = dict(old.get(k) or {})
             for kk, vv in (v or {}).items():
