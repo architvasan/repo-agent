@@ -106,6 +106,15 @@ def platform_entry(**kw) -> dict:
         'notes': '',
         'source': None,          # where the recipe was harvested from
         'weights': None,         # see weights_spec(); None means NOT YET ASSESSED
+        # The directory a command must run FROM, when it resolves its own
+        # arguments relative to the CWD. rfd4-generate takes `inputs=X.yaml` and
+        # looks for X.yaml in the CWD, so the identical command succeeds from the
+        # inputs directory and dies with "Input path X.yaml does not exist"
+        # anywhere else. That cost a pinned GPU tile to learn, and it was learned
+        # WITH the upstream test script in hand -- an agent reading prose notes
+        # will miss it. A structured field is rendered as its own instruction.
+        'run_from': '',
+        'run_from_why': '',      # what breaks when you run from elsewhere
     }
     e.update(kw)
     return e
