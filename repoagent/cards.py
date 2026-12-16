@@ -115,6 +115,11 @@ def platform_entry(**kw) -> dict:
         # will miss it. A structured field is rendered as its own instruction.
         'run_from': '',
         'run_from_why': '',      # what breaks when you run from elsewhere
+        # The top-level module(s) an agent actually types after `import`. Keep it
+        # here, not inferred: a repository name, a distribution name and an import
+        # name are three different strings. RFD4-Proteina installs as
+        # rfd4_proteina and imports as `rfproteina`; every obvious guess fails.
+        'import_modules': [],
     }
     e.update(kw)
     return e

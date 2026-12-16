@@ -138,7 +138,13 @@ def _merge(old: dict, new: dict) -> dict:
         if k in ('local', 'docs'):
             merged = dict(old.get(k) or {})
             for kk, vv in (v or {}).items():
-                if vv not in (None, '', [], {}):
+                if vv == CLEAR:
+                    # CLEAR was honored only at the TOP level, so a false claim
+                    # stored INSIDE one of these blocks could not be retracted at
+                    # all: an empty value reads as "no change" and the wrong value
+                    # survived every attempt to remove it.
+                    merged.pop(kk, None)
+                elif vv not in (None, '', [], {}):
                     merged[kk] = vv
             out[k] = merged
         elif k == 'platforms':
@@ -146,17 +152,31 @@ def _merge(old: dict, new: dict) -> dict:
             for pname, pentry in (v or {}).items():
                 base = dict(merged.get(pname) or _cards.platform_entry())
                 for kk, vv in (pentry or {}).items():
-                    # CLEAR is honoured INSIDE a platform too, not only at the
-                    # card's top level. Without this a per-platform verdict could
-                    # never be retracted: `blocked` on openmm/openmm said "not an
-                    # installable Python package", which stopped being true the
-                    # moment a cmake+wrapper recipe built OpenMM 8.2.0 with a
-                    # working OpenCL platform -- and neither pop() nor writing ''
-                    # could remove it, because both look like "no new value".
-                    # Retraction must be EXPLICIT (this sentinel), never a
-                    # side effect of an empty field.
                     if vv == CLEAR:
-                        base[kk] = '' if isinstance(base.get(kk), str) else None
+                        # Retracting a per-machine claim is the whole reason this
+                        # path exists: `reduce` asserted four import names for a
+                        # C++ program with no Python module, and nothing could
+                        # take them back.
+                        #
+                        # Take the empty form from the SCHEMA, not from the value
+                        # being cleared. Typing off the current value cannot
+                        # restore a list that is presently None -- clearing
+                        # import_modules on a card that had never set it left None,
+                        # which reads as "nobody assessed this" when the point was
+                        # to record "assessed: there is no Python module".
+                        #
+                        # The same path is what lets a per-platform verdict be
+                        # retracted at all: `blocked` on openmm/openmm said "not an
+                        # installable Python package", which stopped being true the
+                        # moment a cmake+wrapper recipe built OpenMM 8.2.0 with a
+                        # working OpenCL platform -- and neither pop() nor writing
+                        # '' could remove it, because both look like "no new
+                        # value". Retraction must be EXPLICIT (this sentinel),
+                        # never a side effect of an empty field.
+                        blank = _cards.platform_entry().get(kk, None)
+                        base[kk] = ([] if isinstance(blank, list)
+                                    else {} if isinstance(blank, dict)
+                                    else '' if isinstance(blank, str) else None)
                     elif vv not in (None, '', [], {}):
                         base[kk] = vv
                 merged[pname] = base

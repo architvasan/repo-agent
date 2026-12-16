@@ -22,7 +22,7 @@ import json
 import re
 from pathlib import Path
 
-from . import cards
+from . import hpcverify, cards
 
 # The configured install root, parameterized first so the generic /flare rule
 # below cannot shred it into ${LOAM_SOFTWARE_ROOT}/avasan/Software/...
@@ -369,6 +369,25 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                            + '\n>\n> The commands below are kept so the failure is '
                              'reproducible and so any later fix starts from them. Do not '
                              'spend a queue slot on them expecting them to work.\n')
+            # Filter through the stoplist BEFORE rendering. Making this field
+            # visible turned dormant junk into an instruction: `reduce` carried
+            # ['command_line', 'libtbx_refresh', 'update_het_dict', '__init__']
+            # and would now have told an agent to `import command_line` -- for a
+            # C++ program with no Python module at all.
+            mods = [m for m in (p.get('import_modules') or [])
+                    if m and m.lower() not in hpcverify.NOT_A_MODULE]
+            if mods:
+                # First line of any Python that uses this tool. Measured need:
+                # asked for the import name, a model given a skill WITHOUT this
+                # line answers "not stated" (correct) or guesses the repository
+                # title (wrong, and fails on line 1).
+                one = ', '.join(f'`{m}`' for m in mods)
+                out.append(f"**Import as:** {one}"
+                           + ('  — note this differs from the repository name.\n'
+                              if any(m.lower().replace('_', '-')
+                                     not in (card.get('name') or '').lower()
+                                     .replace('_', '-') for m in mods)
+                              else '\n'))
             # BEFORE the commands, not after: a reader who copies the block and
             # stops has already lost if the cd came later.
             if p.get('run_from'):
