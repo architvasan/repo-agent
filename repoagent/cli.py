@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import api as api_mod, campaigns as campaigns_mod, cards, install as install_mod, servers as servers_mod, \
     subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
+from . import route as route_mod
 from . import sources
 
 
@@ -146,6 +147,42 @@ def cmd_docs(cfg, a):
 def cmd_find(cfg, a):
     return _out(retrieve.find(cfg, a.task, limit=a.limit, agent=a.agent,
                               allow_live=not a.no_live))
+
+
+def cmd_route(cfg, a):
+    """prompt -> the skills to use, with every other card accounted for."""
+    corpus = store.read_cards(cfg)
+    r = route_mod.route(corpus, a.prompt, machine=a.machine, limit=a.limit,
+                        include_unusable=a.include_unusable)
+    if not route_mod.reconciles(r):
+        # Refuse to print a selection that does not add up. A selector that
+        # loses cards silently is the bug this command exists to prevent, so it
+        # fails loudly rather than returning a plausible-looking subset.
+        raise SystemExit(
+            f"BUG: {r['considered']} cards considered but "
+            f"{len(r['selected'])} selected + {len(r['rejected'])} rejected "
+            "do not reconcile; refusing to print a selection that loses cards")
+    if a.json:
+        return _out(r)
+    print(f"prompt: {r['prompt']}")
+    print(f"considered {r['considered']} cards on {r['machine']}; "
+          f"selected {len(r['selected'])}, rejected {len(r['rejected'])}\n")
+    for e in r['selected']:
+        print(f"  [{e['state']}] {e['name']}")
+        print(f"      {e['detail']}")
+        if e['matched_capabilities']:
+            print(f"      provides: {', '.join(e['matched_capabilities'])}")
+        if e['unconfirmed_capabilities']:
+            print(f"      NOT confirmed: {e['unconfirmed_note']}")
+        if e['substitution_note']:
+            print(f"      {e['substitution_note']}")
+    if r['gaps']:
+        print(f"\nGAPS: {', '.join(r['gaps'])}")
+        print(f"  {r['gap_note']}")
+        if r['gap_mentioned_note']:
+            print(f"  {r['gap_mentioned_note']}")
+    print(f"\nordering: {r['chaining']}")
+    return 0
 
 
 def cmd_serve(cfg, a):
@@ -469,6 +506,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--agent', default='unknown')
     s.add_argument('--no-live', action='store_true')
     s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser('route',
+                       help='prompt -> which skills to use, accounting for every card')
+    s.add_argument('prompt')
+    s.add_argument('--machine', default='aurora')
+    s.add_argument('--limit', type=int, default=12)
+    s.add_argument('--include-unusable', action='store_true',
+                   help='also return cards that are blocked or marked do_not_use')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_route)
 
     s = sub.add_parser('serve', help='hand one card to an agent (and log it)')
     s.add_argument('key')
