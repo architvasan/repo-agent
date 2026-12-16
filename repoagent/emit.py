@@ -239,7 +239,14 @@ def _root_exports(block, cfg) -> list[str]:
         name = cfg.get(var) or ('REPOAGENT_SOFTWARE_ROOT' if var == 'software_root_var'
                                 else 'PROJECT_ROOT')
         val = (cfg.get(key) or '').rstrip('/')
-        if val and ('${' + name + '}') in text:
+        # Trigger on the LITERAL root as well as the variable. Blocks reach this
+        # helper in two different states: `install` is stored in portable form and
+        # already spells ${REPOAGENT_SOFTWARE_ROOT}, but an `env` mapping holds the
+        # real path and is only rewritten into ${PROJECT_ROOT} later, when body()
+        # parameterizes the finished document. Testing for the variable alone saw
+        # nothing to do on those blocks, so the export was omitted and the reader
+        # was left with a variable that the same pass had just introduced.
+        if val and (('${' + name + '}') in text or val in text):
             # A sentinel: body() parameterizes the whole document at the end,
             # which would rewrite this literal path straight back into
             # ${NAME} and leave `export NAME=${NAME}`, assigning nothing.
@@ -408,8 +415,18 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
             if p.get('modules'):
                 out.append('```bash\n' + '\n'.join(p['modules']) + '\n```\n')
             if p.get('env'):
+                # Root exports belong HERE too, not only on the install block.
+                # _root_exports was called at exactly one site -- install -- so a
+                # card spelling ${PROJECT_ROOT} in its env (chai-lab's
+                # CHAI_DOWNLOADS_DIR is the live example) shipped the variable
+                # undefined, and the reader got a "Values withheld" note instead
+                # of the path. On 2026-12-16 two campaigns each burned about
+                # twenty of their forty steps hunting the filesystem for weights
+                # that were on disk the whole time, because the one line naming
+                # where they are expanded to nothing.
+                env_lines = [f'export {k}={v}' for k, v in p['env'].items()]
                 out.append('```bash\n' + '\n'.join(
-                    f'export {k}={v}' for k, v in p['env'].items()) + '\n```\n')
+                    _root_exports(env_lines, cfg) + env_lines) + '\n```\n')
             if p.get('blocked'):
                 # Before the commands, not after: an agent that reads top-down
                 # must learn the recipe is known-broken BEFORE it starts copying
@@ -504,7 +521,7 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                                f"curator's machine at `{(r.get('paths') or ['?'])[0]}`. "
                                'That is evidence the software runs there; it carries '
                                'no commit, so it cannot tell you WHAT was installed.\n')
-            out.extend(_weights_block(p.get('weights')))
+            out.extend(_weights_block(p.get('weights'), cfg))
             if p.get('notes'):
                 out.append(p['notes'] + '\n')
         out.append('')
@@ -540,6 +557,35 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                    f"first evidence: {prov.get('evidence')}")
     out.append('')
     text = parameterize('\n'.join(out), cfg)
+    # A root the CONFIG KNOWS is not a redaction. The parameterizer rewrites real
+    # paths into ${PROJECT_ROOT} etc. for sharing, and until now every such name
+    # fell through to "Values withheld" -- even when config carried the value and
+    # could simply have stated it. That is how 33 cards came to name a path and
+    # then decline to resolve it: an agent on the very machine the card describes
+    # read `export CHAI_DOWNLOADS_DIR=${PROJECT_ROOT}/...`, expanded it to
+    # nothing, and went hunting for weights already on disk.
+    #
+    # Only roots the config defines are emitted. Anything else still falls through
+    # to the withheld note below, so a shared card still publishes no layout: what
+    # a reader gets is governed by the config they render with.
+    root_exports = []
+    for _var, _key in (('software_root_var', 'software_root'),
+                       ('project_root_var', 'project_root')):
+        _name = (cfg or {}).get(_var) or ('REPOAGENT_SOFTWARE_ROOT'
+                                          if _var == 'software_root_var'
+                                          else 'PROJECT_ROOT')
+        _val = ((cfg or {}).get(_key) or '').rstrip('/')
+        if _val and ('${' + _name + '}') in text and f'export {_name}=' not in text:
+            # The sentinel again: a literal written here would be rewritten back
+            # into ${NAME} by nothing now, but the replacement pass below is the
+            # one place that resolves these, so go through it.
+            root_exports.append(f'export {_name}=@@ROOTVAL:{_name}@@')
+    if root_exports:
+        text += ('\n## Roots this card spells\n\nThe commands above write paths as '
+                 '`${...}` so this card is not welded to one machine. These are the '
+                 'values for the machine it was rendered for -- export them first or '
+                 'the commands fail with `unbound variable`:\n\n```bash\n'
+                 + '\n'.join(root_exports) + '\n```\n')
     # ${PROJECT_ROOT} and friends are REDACTIONS, not variables with values: the
     # parameterizer rewrites project paths so a shared skill does not publish
     # somebody's directory layout. There is nothing to export -- but a reader who
@@ -584,7 +630,7 @@ def _human_bytes(n: int) -> str:
             return f'{n / size:.1f} {unit}'
     return f'{n} B'
 
-def _weights_block(w: dict | None) -> list[str]:
+def _weights_block(w: dict | None, cfg=None) -> list[str]:
     """Render what the tool needs BESIDES its code.
 
     An install that imports is not an install that runs. This block exists so an
@@ -615,8 +661,15 @@ def _weights_block(w: dict | None) -> list[str]:
                    f"assuming this line is still true.\n")
     if w.get('env'):
         out.append('Point the tool at them:\n')
+        # "Point the tool at them" is the single most load-bearing line in a
+        # weights section, and it was the one that expanded to nothing: this block
+        # spells the staged path with ${PROJECT_ROOT} and never defined it, so an
+        # agent read `export CHAI_DOWNLOADS_DIR=${PROJECT_ROOT}/...`, got an empty
+        # prefix, and went hunting. Root exports go first here, as on the install
+        # block.
+        wenv_lines = [f'export {k}={v}' for k, v in w['env'].items()]
         out.append('```bash\n' + '\n'.join(
-            f'export {k}={v}' for k, v in w['env'].items()) + '\n```\n')
+            _root_exports(wenv_lines, cfg) + wenv_lines) + '\n```\n')
     if w.get('download'):
         out.append(('Fetch them yourself' if not obs else 'If they are missing, fetch them')
                    + (f" (~{w['approx_size']})" if w.get('approx_size') else '') + ':\n')
