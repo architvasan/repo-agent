@@ -15,6 +15,10 @@ from __future__ import annotations
 
 import json
 import pathlib
+import os
+import signal
+import subprocess
+import time
 import re
 
 from . import mcpclient
@@ -231,3 +235,213 @@ def validate(path: str, loam_dir: str | None = None) -> dict:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError):
         return {'valid': False, 'error': r.stdout[-400:]}
+
+
+# --- bringing one online -------------------------------------------------
+# probe() and survey() answer "is it up?". Nothing here could make it up, so a
+# down server meant leaving the app, finding the loam checkout, and remembering
+# an interpreter and a working directory. That is the gap this closes.
+#
+# "Deterministically" cannot mean "quickly": a cold start submits a PBS
+# allocation and loam's own warm timeout defaults to four hours. What it CAN
+# mean is a definite answer -- up, starting, or failed, never "should be fine" --
+# and the same request twice leaving one server, not two.
+
+RUNFILE = 'server-launches.json'
+LAUNCH_STATES = ('already_up', 'up', 'starting', 'failed', 'refused')
+
+
+def _runfile(cfg) -> pathlib.Path:
+    base = (cfg or {}).get('state_dir') or (cfg or {}).get('corpus_dir') or '.'
+    return pathlib.Path(base) / RUNFILE
+
+
+def _read_launches(cfg) -> dict:
+    p = _runfile(cfg)
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text() or '{}')
+    except json.JSONDecodeError:
+        return {}
+
+
+def _note_launch(cfg, name: str, entry: dict) -> None:
+    d = _read_launches(cfg)
+    d[name] = entry
+    p = _runfile(cfg)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, indent=1, sort_keys=True) + '\n')
+
+
+def _alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, TypeError):
+        return False
+
+
+def bring_up(cfg, name: str, *, wait: float = 0.0, poll: float = 5.0,
+             deploy_dir=None, execute: bool = True) -> dict:
+    """Start a defined server and report a definite state.
+
+    Idempotent by design: a server already answering is never started again, and
+    a launch this function previously started and that is still alive is reported
+    rather than duplicated. Two of these processes would mean two PBS
+    allocations, one of them unreachable and silently burning the allocation.
+    """
+    rows = {d['name']: d for d in defined(deploy_dir)}
+    if name not in rows:
+        return {'state': 'refused', 'why': f'no server named {name!r}',
+                'known': sorted(rows)}
+    d = rows[name]
+    port = d.get('port')
+    if not port:
+        return {'state': 'refused', 'why': 'this config declares no port'}
+    host = d.get('host') or '127.0.0.1'
+    host = '127.0.0.1' if host in {'0.0.0.0', '::'} else host
+    url = f'http://{host}:{port}/mcp'
+
+    # 1. Already answering? Then there is nothing to do, and saying so is the
+    #    whole point of being idempotent.
+    first = probe(url, timeout=3.0)
+    if first.get('reachable'):
+        return {'state': 'already_up', 'url': url, 'name': name,
+                'server': first.get('server'), 'tool_count': first.get('tool_count'),
+                'nothing_was_started': True}
+
+    # 2. A launch we started earlier may still be coming up. Starting a second
+    #    one would submit a second allocation.
+    prev = _read_launches(cfg).get(name) or {}
+    if _alive(prev.get('pid')):
+        return {'state': 'starting', 'url': url, 'name': name,
+                'pid': prev['pid'], 'started_at': prev.get('started_at'),
+                'log': prev.get('log'),
+                'why_not_started_again': (
+                    'A launch for this server is already running. Two would mean '
+                    'two PBS allocations, one of them unreachable and still '
+                    'spending the account.'),
+                'how_to_watch': f"tail -f {prev.get('log')}"}
+
+    launcher = _launch_command(cfg, d)
+    if launcher.get('error'):
+        return {'state': 'refused', 'why': launcher['error'],
+                'what_to_fix': launcher.get('fix')}
+    if not execute:
+        return {'state': 'refused', 'why': 'dry run: nothing was started',
+                'would_run': launcher['display'], 'cwd': launcher['cwd'],
+                'url': url}
+
+    log = pathlib.Path(launcher['log'])
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, 'ab') as fh:
+        fh.write(f"\n=== launch {name} at {_now()} ===\n".encode())
+        proc = subprocess.Popen(
+            launcher['argv'], cwd=launcher['cwd'], env=launcher['env'],
+            stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True)
+    _note_launch(cfg, name, {'pid': proc.pid, 'started_at': _now(),
+                             'log': str(log), 'url': url,
+                             'argv': launcher['display']})
+
+    waited = 0.0
+    while waited < max(0.0, wait):
+        time.sleep(min(poll, max(0.0, wait) - waited))
+        waited += poll
+        if proc.poll() is not None:
+            return {'state': 'failed', 'name': name, 'url': url,
+                    'exit_code': proc.returncode, 'log': str(log),
+                    'log_tail': _tail(log, 25),
+                    'what_this_means': 'the launcher exited before the server '
+                                       'answered; nothing is listening'}
+        p = probe(url, timeout=3.0)
+        if p.get('reachable'):
+            return {'state': 'up', 'name': name, 'url': url, 'pid': proc.pid,
+                    'seconds': round(waited, 1), 'server': p.get('server'),
+                    'tool_count': p.get('tool_count'), 'log': str(log)}
+
+    return {
+        'state': 'starting', 'name': name, 'url': url, 'pid': proc.pid,
+        'waited_seconds': round(waited, 1), 'log': str(log),
+        'not_yet_answering': (
+            'The launcher is running but the server has not answered yet. A cold '
+            'start submits a PBS allocation and waits in the queue, so this is '
+            'normal and can take a long time -- it is NOT a failure.'),
+        'how_to_watch': f'tail -f {log}',
+        'check_again': f'repoagent servers --probe {name}',
+        'stop_it_with': f'repoagent servers --stop {name}   # SIGINT, never -9',
+    }
+
+
+def stop(cfg, name: str) -> dict:
+    """Stop a server this app started. SIGINT only.
+
+    serve_only.py releases its PBS allocation on SIGINT. A SIGKILL skips that
+    handler and leaks the allocation, which keeps spending the account with
+    nothing listening -- so this never escalates to -9, even if the process is
+    slow to go.
+    """
+    prev = _read_launches(cfg).get(name) or {}
+    pid = prev.get('pid')
+    if not pid:
+        return {'stopped': False, 'why': f'no launch of {name!r} recorded here',
+                'note': 'a server started outside this app is not ours to stop'}
+    if not _alive(pid):
+        return {'stopped': False, 'already_gone': True, 'pid': pid}
+    try:
+        os.kill(pid, signal.SIGINT)
+    except OSError as e:
+        return {'stopped': False, 'pid': pid, 'error': str(e)}
+    return {'stopped': True, 'pid': pid, 'signal': 'SIGINT',
+            'why_not_kill_9': ('serve_only releases the PBS allocation in its '
+                               'SIGINT handler; -9 skips it and leaks the '
+                               'allocation'),
+            'confirm_with': f'repoagent servers --probe {name}'}
+
+
+def _tail(path, n: int = 20) -> list[str]:
+    try:
+        return pathlib.Path(path).read_text(errors='replace').splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def _now() -> str:
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _launch_command(cfg, d: dict) -> dict:
+    """Resolve HOW to start this server, or say exactly what is missing.
+
+    The recipe lives in config, not in code: the loam checkout and its interpreter
+    are the user's, and guessing at either is how a launcher starts the wrong
+    python against the wrong campaign.
+    """
+    loam_dir = (cfg or {}).get('loam_dir')
+    if not loam_dir:
+        return {'error': 'config has no loam_dir, so the launcher does not know '
+                         'where loam lives',
+                'fix': "set loam_dir in the repoagent config to the loam checkout"}
+    loam_path = pathlib.Path(str(loam_dir)).expanduser()
+    if not loam_path.is_dir():
+        return {'error': f'loam_dir does not exist: {loam_path}',
+                'fix': 'point loam_dir at the loam checkout'}
+    py = (cfg or {}).get('loam_python') or str(loam_path / '.venv312' / 'bin' / 'python')
+    if not pathlib.Path(py).exists():
+        return {'error': f'loam interpreter not found: {py}',
+                'fix': "set loam_python in the repoagent config"}
+    serve = DEPLOY_DIR / 'serve_only.py'
+    if not serve.exists():
+        return {'error': f'serve_only.py is missing from {DEPLOY_DIR}'}
+    cfg_path = pathlib.Path(d.get('_path') or (DEPLOY_DIR / f"{d['name']}.yaml"))
+    env = dict(os.environ)
+    env.setdefault('HPC_MIN_BATCH_ROWS', '1')
+    argv = [py, str(serve), '--warm', str(cfg_path)]
+    logdir = pathlib.Path((cfg or {}).get('state_dir') or '.') / 'server-logs'
+    return {'argv': argv, 'cwd': str(loam_path), 'env': env,
+            'log': str(logdir / f"{d['name']}.log"),
+            'display': ' '.join(argv)}

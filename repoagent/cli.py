@@ -15,6 +15,7 @@ from pathlib import Path
 from . import api as api_mod, campaigns as campaigns_mod, cards, install as install_mod, servers as servers_mod, \
     subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
 from . import focus as focus_mod
+from . import provision as provision_mod
 from . import sources
 
 
@@ -328,6 +329,22 @@ def cmd_focus(cfg, a):
             # A refusal here is a message to a person, not a crash: a traceback
             # buries the one sentence that says what to do instead.
             raise SystemExit(str(e).strip("'").lstrip("'"))
+    if a.name and (a.survey or a.plan_install or a.install):
+        lst = focus_mod.summary(cfg, a.name)['lists'].get(a.name)
+        if not lst:
+            raise SystemExit(f'no focus list {a.name!r}')
+        # Work only the items still open. An item already ported or dropped is
+        # not re-installed just because the list was swept again.
+        keys = [i['key'] for i in lst['items']
+                if i['state'] in ('todo', 'claimed', 'missing_by_record')]
+        if a.survey:
+            return _out(provision_mod.survey(cfg, keys, machine=a.machine,
+                                             live=bool(a.live)))
+        if a.plan_install:
+            return _out(provision_mod.plan(cfg, keys, machine=a.machine))
+        return _out(provision_mod.run(cfg, keys, machine=a.machine,
+                                      execute=bool(a.execute), queue=a.queue,
+                                      list_name=a.name, by=a.by or 'claude'))
     if a.name and a.next:
         return _out(focus_mod.next_up(cfg, a.name, limit=int(a.limit or 5)))
     return _out(focus_mod.summary(cfg, a.name))
@@ -411,6 +428,23 @@ def cmd_tokens(cfg, a):
 
 
 def cmd_servers(cfg, a):
+    if a.up:
+        # Bring one online and report a DEFINITE state. A cold start submits a
+        # PBS allocation, so --wait is how long to watch before answering
+        # 'starting' -- which is a real answer, not a failure.
+        return _out(servers_mod.bring_up(cfg, a.up, wait=float(a.wait or 0),
+                                         execute=not a.dry_run))
+    if a.stop:
+        return _out(servers_mod.stop(cfg, a.stop))
+    if a.probe:
+        rows = {d['name']: d for d in servers_mod.defined()}
+        d = rows.get(a.probe)
+        if not d:
+            raise SystemExit(f'no server named {a.probe!r}; known: '
+                             + ', '.join(sorted(rows)))
+        host = d.get('host') or '127.0.0.1'
+        host = '127.0.0.1' if host in {'0.0.0.0', '::'} else host
+        return _out(servers_mod.probe(f"http://{host}:{d.get('port')}/mcp"))
     if a.validate:
         out = {}
         for d in servers_mod.defined():
@@ -629,6 +663,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--note', default='')
     s.add_argument('--by', default='')
     s.add_argument('--machine', default='aurora')
+    s.add_argument('--survey', action='store_true',
+                   help='is each item installed on the machine? reads the corpus')
+    s.add_argument('--live', action='store_true',
+                   help='with --survey, also ask the machine itself')
+    s.add_argument('--plan-install', action='store_true', dest='plan_install',
+                   help='show the recorded steps an install WOULD run; runs nothing')
+    s.add_argument('--install', action='store_true',
+                   help='install the items that need it (dry run without --execute)')
+    s.add_argument('--execute', action='store_true',
+                   help='actually run the install steps')
+    s.add_argument('--queue', default=None)
     s.set_defaults(fn=cmd_focus)
 
     s = sub.add_parser('subjects', help='library shelves; classify cards into them')
@@ -662,6 +707,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help='also probe 8040-8099 for servers with no config here')
     s.add_argument('--validate', action='store_true',
                    help="run every config through loam's own loader instead")
+    s.add_argument('--up', metavar='NAME',
+                   help='bring this server online (idempotent: never starts a '
+                        'second one)')
+    s.add_argument('--stop', metavar='NAME',
+                   help='stop a server this app started (SIGINT, never -9: the '
+                        'allocation is released in the SIGINT handler)')
+    s.add_argument('--probe', metavar='NAME', help='ask one server if it is up')
+    s.add_argument('--wait', default='0',
+                   help='with --up, seconds to watch for it to answer before '
+                        "reporting 'starting'")
+    s.add_argument('--dry-run', action='store_true',
+                   help='with --up, show the launch command and start nothing')
     s.set_defaults(fn=cmd_servers)
 
     s = sub.add_parser('servers-new',
