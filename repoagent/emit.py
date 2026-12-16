@@ -313,7 +313,47 @@ def body(card: dict, cfg=None) -> str:
                              'reproducible and so any later fix starts from them. Do not '
                              'spend a queue slot on them expecting them to work.\n')
             if p.get('install'):
+                # HAND-OFF BLOCK: everything another person's agent needs to run
+                # this without reading RepoAgent's source. The steps alone are
+                # not enough -- they reference ${REPOAGENT_SOFTWARE_ROOT}, which
+                # nothing else defines, and they only work in ONE shell because
+                # of `source .../activate`. Both were learned the hard way here
+                # and were previously known only to build_script().
+                out.append('**To run this yourself:**\n')
+                out.append('1. Pick a writable directory with room for source '
+                           'trees and virtualenvs, and export it:\n')
+                root_var = '${REPOAGENT_SOFTWARE_ROOT}'
+                out.append('```bash\nexport REPOAGENT_SOFTWARE_ROOT=/your/writable/path\n```\n'
+                           if root_var in '\n'.join(p['install']) else '')
+                out.append('2. Run the steps below as **one bash script**, not line by '
+                           'line: a `source .../activate` in one shell does not '
+                           'reach the next. Keep `set -u` OFF across the `module` '
+                           "lines -- Lmod's bash init reads `ZSH_EVAL_CONTEXT` "
+                           'without a default and dies under `nounset`.\n')
+                if p.get('import_modules'):
+                    mods = ', '.join(f'`{m}`' for m in p['import_modules'])
+                    out.append(f'3. Confirm it worked by importing {mods} -- these '
+                               'names were READ FROM THE SOURCE TREE, not guessed '
+                               "from the package's title, so they are what actually "
+                               'exists:\n')
+                    first = p['import_modules'][0]
+                    out.append(f'```bash\npython -c "import {first}; print({first})"\n```\n')
+                else:
+                    out.append('3. This card records no import name, so there is no '
+                               'generic success check: read the steps and decide '
+                               'what proves it for you.\n')
                 out.append('```bash\n' + '\n'.join(p['install']) + '\n```\n')
+                if p.get('install_literal') and p['install_literal'] != p['install']:
+                    out.append('The form above is portable. The form actually proven '
+                               'on this machine used real absolute paths; ask the '
+                               'curator for `install_literal` if you need to '
+                               'reproduce the exact run.\n')
+                if p.get('reference_env'):
+                    r = p['reference_env']
+                    out.append(f"A working build of this already existed on the "
+                               f"curator's machine at `{(r.get('paths') or ['?'])[0]}`. "
+                               'That is evidence the software runs there; it carries '
+                               'no commit, so it cannot tell you WHAT was installed.\n')
             out.extend(_weights_block(p.get('weights')))
             if p.get('notes'):
                 out.append(p['notes'] + '\n')
