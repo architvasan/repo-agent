@@ -502,6 +502,29 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                    f"first evidence: {prov.get('evidence')}")
     out.append('')
     text = parameterize('\n'.join(out), cfg)
+    # ${PROJECT_ROOT} and friends are REDACTIONS, not variables with values: the
+    # parameterizer rewrites project paths so a shared skill does not publish
+    # somebody's directory layout. There is nothing to export -- but a reader who
+    # is not told that sees `export HF_HOME=${PROJECT_ROOT}/...` and gets an
+    # unbound variable, so say plainly that the value was withheld on purpose and
+    # what to put there.
+    redacted = sorted({v for v in re.findall(r'\$\{([A-Z_]+)\}', text)
+                       if f'export {v}=' not in text
+                       and v not in ('HOME', 'USER', 'PATH', 'PWD', 'TMPDIR',
+                                     'PYTHONPATH', 'LD_LIBRARY_PATH', 'SHELL',
+                                     'HOSTNAME', 'CUDA_VISIBLE_DEVICES')})
+    if redacted:
+        names = ', '.join(f'`${{{v}}}`' for v in redacted)
+        one = len(redacted) == 1
+        text += ('\n## Values withheld from this card\n\n'
+                 f'{names} {"is NOT a variable" if one else "are NOT variables"} you '
+                 f'can export -- no value for {"it" if one else "them"} is recorded '
+                 f'here. {"It stands" if one else "They stand"} where a real path or '
+                 'account name was removed, so this card can be shared without '
+                 'publishing somebody\'s directory layout or allocation. Substitute '
+                 f'your own before running anything that uses {"it" if one else "them"}'
+                 '; a command containing one fails with `unbound variable` if you '
+                 'paste it as-is.\n')
     # Now put the real paths into the export lines, after parameterize can no
     # longer undo them.
     for var, key in (('software_root_var', 'software_root'),
