@@ -15,6 +15,15 @@ from urllib.parse import parse_qs, urlparse
 from . import (cards, drift, emit, hpcverify, pack, retrieve, servers, store,
                subjects as subjects_mod, usagelog)
 
+try:  # soft on purpose: see the note in gaps.py about stacked PRs
+    from . import drills as drills_mod
+except Exception:  # pragma: no cover
+    drills_mod = None
+try:
+    from . import gaps as gaps_mod
+except Exception:  # pragma: no cover
+    gaps_mod = None
+
 PAGE = r'''<!doctype html><html><head><meta charset="utf-8">
 <title>RepoAgent</title><style>
 *{box-sizing:border-box}
@@ -618,6 +627,40 @@ def make_handler(cfg):
                 return self._send(json.dumps(
                     {'pending': hpcverify.pending(cfg, (q.get('machine') or ['aurora'])[0])},
                     default=str).encode(), 'application/json')
+            if u.path == '/api/drills':
+                # Transparency surface for the tag-team loop: which skills a weak
+                # model was asked to use, what it claimed, and what a reader
+                # concluded -- kept apart on purpose.
+                if drills_mod is None:
+                    return self._send(json.dumps(
+                        {'unavailable': 'the drills module is not installed in '
+                                        'this build'}).encode(),
+                        'application/json')
+                data = drills_mod.load(cfg)
+                rows = data.get('drills', [])
+                want = (q.get('id') or [''])[0]
+                if want:
+                    rows = [d for d in rows if d.get('id') == want]
+                return self._send(json.dumps({
+                    'drills': [{
+                        'id': d.get('id'), 'skill': d.get('skill_key'),
+                        'model': d.get('model'), 'model_input': d.get('model_input'),
+                        'machine': d.get('machine'), 'opened': d.get('opened'),
+                        'closed': d.get('closed'),
+                        'fixes': d.get('card_fixes', []),
+                        'progress': drills_mod.progress(d),
+                    } for d in rows],
+                    'unreadable': data.get('unreadable'),
+                }, default=str).encode(), 'application/json')
+            if u.path == '/api/gaps':
+                if gaps_mod is None:
+                    return self._send(json.dumps(
+                        {'unavailable': 'the gaps module is not installed in '
+                                        'this build'}).encode(),
+                        'application/json')
+                g = gaps_mod.load(cfg) if hasattr(gaps_mod, 'load') else {}
+                return self._send(json.dumps(g, default=str).encode(),
+                                  'application/json')
             if u.path == '/api/find':
                 task = (q.get('task') or [''])[0]
                 res = retrieve.find(cfg, task, agent='dashboard', allow_live=False)
