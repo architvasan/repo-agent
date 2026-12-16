@@ -15,6 +15,11 @@ from urllib.parse import parse_qs, urlparse
 from . import (cards, drift, emit, hpcverify, pack, retrieve, servers, store,
                subjects as subjects_mod, usagelog)
 
+try:  # soft: a missing module should disable ONE endpoint, not the dashboard
+    from . import focus as focus_mod
+except Exception:  # pragma: no cover
+    focus_mod = None
+
 PAGE = r'''<!doctype html><html><head><meta charset="utf-8">
 <title>RepoAgent</title><style>
 *{box-sizing:border-box}
@@ -618,6 +623,29 @@ def make_handler(cfg):
                 return self._send(json.dumps(
                     {'pending': hpcverify.pending(cfg, (q.get('machine') or ['aurora'])[0])},
                     default=str).encode(), 'application/json')
+            if u.path == '/api/focus':
+                # The worklist the USER owns: which skills to port or validate,
+                # in their order. Read-only here. Writes stay on the CLI on
+                # purpose -- an endpoint that lets anything reorder your
+                # priorities is the opposite of what this is for.
+                if focus_mod is None:
+                    return self._send(json.dumps(
+                        {'unavailable': 'the focus module is not installed in '
+                                        'this build'}).encode(),
+                        'application/json')
+                want = (q.get('name') or [''])[0] or None
+                if want and (q.get('next') or [''])[0]:
+                    try:
+                        return self._send(json.dumps(
+                            focus_mod.next_up(cfg, want,
+                                              limit=int((q.get('limit') or ['5'])[0])),
+                            default=str).encode(), 'application/json')
+                    except (KeyError, ValueError) as e:
+                        return self._send(json.dumps({'error': str(e)}).encode(),
+                                          'application/json')
+                return self._send(json.dumps(focus_mod.summary(cfg, want),
+                                             default=str).encode(),
+                                  'application/json')
             if u.path == '/api/find':
                 task = (q.get('task') or [''])[0]
                 res = retrieve.find(cfg, task, agent='dashboard', allow_live=False)
