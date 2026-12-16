@@ -33,20 +33,42 @@ def _root_rules(cfg):
     silently becomes ${PROJECT_ROOT} while the other becomes the install root."""
     if not cfg:
         return []
-    root = (cfg.get('software_root') or '').rstrip('/')
-    var = cfg.get('software_root_var') or 'REPOAGENT_SOFTWARE_ROOT'
-    if not root:
-        return []
-    spellings = {root}
-    m = re.match(r'^/flare/(.+)$', root)
-    if m:
-        spellings.add(f'/lus/flare/projects/{m.group(1)}')
-    m = re.match(r'^/lus/flare/projects/(.+)$', root)
-    if m:
-        spellings.add(f'/flare/{m.group(1)}')
-    # longest first, so a prefix never shadows the fuller spelling
-    return [(re.compile(re.escape(s)), '${' + var + '}')
-            for s in sorted(spellings, key=len, reverse=True)]
+    # Both CONFIGURED roots need this, not just the install root. project_root
+    # was spelled only one way here, so a card naming the other spelling fell
+    # through to the generic /flare/<proj> rule and shipped as an undefined
+    # ${LOAM_SOFTWARE_ROOT} with its real path withheld -- 13 packed cards, each
+    # one unfollowable. A drilled agent hit this live: the chai-lab card pointed
+    # at ${PROJECT_ROOT}/agentic_campaign_09_26/.../models/chai, the variable was
+    # empty, and the agent spent three steps guessing paths and running `find`
+    # over a Lustre tree for weights the card already knew the location of.
+    # Verified by comparing inodes on the machine itself: the short and long
+    # spellings of a project directory resolve to ONE directory, so a card using
+    # either must reach the same variable.
+    pairs = [
+        (cfg.get('software_root'),
+         cfg.get('software_root_var') or 'REPOAGENT_SOFTWARE_ROOT'),
+        (cfg.get('project_root'),
+         cfg.get('project_root_var') or 'PROJECT_ROOT'),
+    ]
+    rules = []
+    for raw, var in pairs:
+        root = (raw or '').rstrip('/')
+        if not root:
+            continue
+        spellings = {root}
+        m = re.match(r'^/flare/(.+)$', root)
+        if m:
+            spellings.add(f'/lus/flare/projects/{m.group(1)}')
+        m = re.match(r'^/lus/flare/projects/(.+)$', root)
+        if m:
+            spellings.add(f'/flare/{m.group(1)}')
+        for sp in spellings:
+            rules.append((sp, var))
+    # Longest first ACROSS BOTH roots: software_root usually sits inside
+    # project_root, so sorting per-root would let the shorter project spelling
+    # claim a path that belongs to the install root.
+    rules.sort(key=lambda r: len(r[0]), reverse=True)
+    return [(re.compile(re.escape(sp)), '${' + var + '}') for sp, var in rules]
 
 
 # (pattern, replacement) - replacement is an env var the campaign already sets.
@@ -239,12 +261,51 @@ def _root_exports(block, cfg) -> list[str]:
         name = cfg.get(var) or ('REPOAGENT_SOFTWARE_ROOT' if var == 'software_root_var'
                                 else 'PROJECT_ROOT')
         val = (cfg.get(key) or '').rstrip('/')
-        if val and ('${' + name + '}') in text:
+        # Trigger on the LITERAL root as well as the variable. Blocks reach this
+        # helper in two different states: `install` is stored in portable form and
+        # already spells ${REPOAGENT_SOFTWARE_ROOT}, but an `env` mapping holds the
+        # real path and is only rewritten into ${PROJECT_ROOT} later, when body()
+        # parameterizes the finished document. Testing for the variable alone saw
+        # nothing to do on those blocks, so the export was omitted and the reader
+        # was left with a variable that the same pass had just introduced.
+        if val and (('${' + name + '}') in text or val in text):
             # A sentinel: body() parameterizes the whole document at the end,
             # which would rewrite this literal path straight back into
             # ${NAME} and leave `export NAME=${NAME}`, assigning nothing.
             out.append(f'export {name}=@@ROOTVAL:{name}@@')
     return out
+
+
+# Machine-level accelerator facts. A card describes a TOOL; which accelerator the
+# machine has is the same for every card on it, so no card said it -- and a drilled
+# agent on an Intel machine reached for `nvidia-smi` at step 14 and learnt nothing.
+# 28 of 33 tier-3 packed cards named nothing about the accelerator. The failure is
+# quiet and expensive: torch.cuda.is_available() returns False on this hardware, so
+# a tool "works" on CPU at a fraction of the speed and nothing reports an error.
+ACCELERATOR = {
+    'aurora': (
+        'Intel Data Center GPU Max (Ponte Vecchio). **There is no CUDA here.**\n\n'
+        '- 6 GPUs x 2 tiles = **12 tiles per node** under '
+        '`ZE_FLAT_DEVICE_HIERARCHY=FLAT`; pin one rank per tile with '
+        '`ZE_AFFINITY_MASK`.\n'
+        '- In PyTorch use **`torch.xpu`**, not `torch.cuda`: `torch.xpu.device_count()`\n'
+        '- To inspect devices use **`xpu-smi`** or **`sycl-ls`**. `nvidia-smi` is not '
+        'installed and its absence says nothing about the GPUs.\n'
+        '- `torch.cuda.is_available()` returns False on working hardware. Code that '
+        'branches on it falls back to CPU silently -- no error, just a tool that '
+        'appears to run and takes orders of magnitude longer.\n'
+    ),
+}
+
+
+def _accelerator_note(machine: str, cfg=None) -> str:
+    """One short block of machine truth, so a card does not have to repeat it and
+    a reader does not have to discover it by running the wrong tool."""
+    text = ((cfg or {}).get('accelerator_notes') or {}).get(machine) \
+        or ACCELERATOR.get(machine)
+    if not text:
+        return ''
+    return f'**Accelerator on {machine}:** {text}\n'
 
 def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     ttl = (cfg.get('drift_ttl_days') if cfg else 7) or 7
@@ -407,9 +468,22 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                 out.append(f"Use the machine-specific fork `{p['fork']}`, not upstream.\n")
             if p.get('modules'):
                 out.append('```bash\n' + '\n'.join(p['modules']) + '\n```\n')
+            acc = _accelerator_note(name, cfg)
+            if acc:
+                out.append(acc)
             if p.get('env'):
+                # Root exports belong HERE too, not only on the install block.
+                # _root_exports was called at exactly one site -- install -- so a
+                # card spelling ${PROJECT_ROOT} in its env (chai-lab's
+                # CHAI_DOWNLOADS_DIR is the live example) shipped the variable
+                # undefined, and the reader got a "Values withheld" note instead
+                # of the path. On 2026-12-16 two campaigns each burned about
+                # twenty of their forty steps hunting the filesystem for weights
+                # that were on disk the whole time, because the one line naming
+                # where they are expanded to nothing.
+                env_lines = [f'export {k}={v}' for k, v in p['env'].items()]
                 out.append('```bash\n' + '\n'.join(
-                    f'export {k}={v}' for k, v in p['env'].items()) + '\n```\n')
+                    _root_exports(env_lines, cfg) + env_lines) + '\n```\n')
             if p.get('blocked'):
                 # Before the commands, not after: an agent that reads top-down
                 # must learn the recipe is known-broken BEFORE it starts copying
@@ -504,7 +578,7 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                                f"curator's machine at `{(r.get('paths') or ['?'])[0]}`. "
                                'That is evidence the software runs there; it carries '
                                'no commit, so it cannot tell you WHAT was installed.\n')
-            out.extend(_weights_block(p.get('weights')))
+            out.extend(_weights_block(p.get('weights'), cfg))
             if p.get('notes'):
                 out.append(p['notes'] + '\n')
         out.append('')
@@ -540,6 +614,35 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                    f"first evidence: {prov.get('evidence')}")
     out.append('')
     text = parameterize('\n'.join(out), cfg)
+    # A root the CONFIG KNOWS is not a redaction. The parameterizer rewrites real
+    # paths into ${PROJECT_ROOT} etc. for sharing, and until now every such name
+    # fell through to "Values withheld" -- even when config carried the value and
+    # could simply have stated it. That is how 33 cards came to name a path and
+    # then decline to resolve it: an agent on the very machine the card describes
+    # read `export CHAI_DOWNLOADS_DIR=${PROJECT_ROOT}/...`, expanded it to
+    # nothing, and went hunting for weights already on disk.
+    #
+    # Only roots the config defines are emitted. Anything else still falls through
+    # to the withheld note below, so a shared card still publishes no layout: what
+    # a reader gets is governed by the config they render with.
+    root_exports = []
+    for _var, _key in (('software_root_var', 'software_root'),
+                       ('project_root_var', 'project_root')):
+        _name = (cfg or {}).get(_var) or ('REPOAGENT_SOFTWARE_ROOT'
+                                          if _var == 'software_root_var'
+                                          else 'PROJECT_ROOT')
+        _val = ((cfg or {}).get(_key) or '').rstrip('/')
+        if _val and ('${' + _name + '}') in text and f'export {_name}=' not in text:
+            # The sentinel again: a literal written here would be rewritten back
+            # into ${NAME} by nothing now, but the replacement pass below is the
+            # one place that resolves these, so go through it.
+            root_exports.append(f'export {_name}=@@ROOTVAL:{_name}@@')
+    if root_exports:
+        text += ('\n## Roots this card spells\n\nThe commands above write paths as '
+                 '`${...}` so this card is not welded to one machine. These are the '
+                 'values for the machine it was rendered for -- export them first or '
+                 'the commands fail with `unbound variable`:\n\n```bash\n'
+                 + '\n'.join(root_exports) + '\n```\n')
     # ${PROJECT_ROOT} and friends are REDACTIONS, not variables with values: the
     # parameterizer rewrites project paths so a shared skill does not publish
     # somebody's directory layout. There is nothing to export -- but a reader who
@@ -584,7 +687,7 @@ def _human_bytes(n: int) -> str:
             return f'{n / size:.1f} {unit}'
     return f'{n} B'
 
-def _weights_block(w: dict | None) -> list[str]:
+def _weights_block(w: dict | None, cfg=None) -> list[str]:
     """Render what the tool needs BESIDES its code.
 
     An install that imports is not an install that runs. This block exists so an
@@ -615,8 +718,15 @@ def _weights_block(w: dict | None) -> list[str]:
                    f"assuming this line is still true.\n")
     if w.get('env'):
         out.append('Point the tool at them:\n')
+        # "Point the tool at them" is the single most load-bearing line in a
+        # weights section, and it was the one that expanded to nothing: this block
+        # spells the staged path with ${PROJECT_ROOT} and never defined it, so an
+        # agent read `export CHAI_DOWNLOADS_DIR=${PROJECT_ROOT}/...`, got an empty
+        # prefix, and went hunting. Root exports go first here, as on the install
+        # block.
+        wenv_lines = [f'export {k}={v}' for k, v in w['env'].items()]
         out.append('```bash\n' + '\n'.join(
-            f'export {k}={v}' for k, v in w['env'].items()) + '\n```\n')
+            _root_exports(wenv_lines, cfg) + wenv_lines) + '\n```\n')
     if w.get('download'):
         out.append(('Fetch them yourself' if not obs else 'If they are missing, fetch them')
                    + (f" (~{w['approx_size']})" if w.get('approx_size') else '') + ':\n')
