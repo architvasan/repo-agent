@@ -7,11 +7,12 @@ the page is rendered per request, so a reload picks up edits.
 from __future__ import annotations
 
 import json
+import pathlib
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (cards, drift, emit, hpcverify, retrieve, servers, store,
+from . import (cards, drift, emit, hpcverify, pack, retrieve, servers, store,
                subjects as subjects_mod, usagelog)
 
 PAGE = r'''<!doctype html><html><head><meta charset="utf-8">
@@ -55,10 +56,52 @@ a{color:#58a6ff}button{background:#21262d;border:1px solid #30363d;color:#e6edf3
 <option value="provenance">by provenance</option>
 </select>
 <input id="q" placeholder="task, e.g. rank binders by residence time">
+<span id="packwrap" title="download this shelf's tools as a skill pack">
+<select id="packtier">
+<option value="ready">ready only</option>
+<option value="">every tier</option>
+</select>
+<button id="packbtn" onclick="getpack()">Download skills</button>
+</span>
 </header><main id="main">loading…</main>
 <div id="modal" onclick="if(event.target.id=='modal')close_()"><div id="box"></div></div>
 <script>
 let D={cards:[],usage:[],board:{},stats:{}}, V='library';
+
+function getpack(){
+  // Pack whatever the current filter shows, so the button means the same thing
+  // as the screen. Sending keys explicitly -- rather than only a subject -- keeps
+  // a search-narrowed shelf packable.
+  const keys = visible_keys();
+  if(!keys.length){ alert('No tools on screen to pack.'); return; }
+  const tier = document.getElementById('packtier').value;
+  const qs = keys.map(k=>'key='+encodeURIComponent(k)).join('&')
+           + (tier ? '&tier='+encodeURIComponent(tier) : '')
+           + '&subject='+encodeURIComponent(pack_name());
+  const b = document.getElementById('packbtn');
+  b.disabled = true; b.textContent = 'Building…';
+  // Fetch rather than navigate, so a no-match reply is shown instead of
+  // dumping a JSON error into a blank tab.
+  fetch('/api/pack?'+qs).then(async r=>{
+    const ct = r.headers.get('Content-Type')||'';
+    if(!ct.includes('gzip')){ alert((await r.json()).error || 'pack failed'); return; }
+    const miss = JSON.parse(r.headers.get('X-Pack-Missing')||'[]');
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (r.headers.get('Content-Disposition')||'').split('filename="')[1]
+                 ?.replace('"','') || 'skills.tar.gz';
+    a.click(); URL.revokeObjectURL(a.href);
+    const n = r.headers.get('X-Pack-Tools');
+    const tiers = r.headers.get('X-Pack-Tiers');
+    // Say what was left out: a pack short of the shelf must not look complete.
+    alert(n+' tool(s) packed '+tiers
+          + (keys.length-Number(n) ? '\n\n'+(keys.length-Number(n))
+             +' of '+keys.length+' on screen were excluded by the tier filter.' : '')
+          + (miss.length ? '\n\nNot in the corpus: '+miss.join(', ') : ''));
+  }).catch(e=>alert('pack failed: '+e))
+   .finally(()=>{ b.disabled=false; b.textContent='Download skills'; });
+}
 const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 function pills(c){let p=[];
  if(c.preference_count)p.push('<span class="pill pin">pinned</span>');
@@ -90,9 +133,27 @@ function shelves(list){
   '</h2><div class="row">'+g[k].map(c=>'<div class="card" onclick="open_(\''+c.key+'\')">'+
   '<div class="nm">'+esc(c.name)+'</div><div class="hk">'+esc(c.hook||'')+'</div>'+pills(c)+
   '</div>').join('')+'</div></div>').join('');}
+function current_list(){
+  // The SAME filter render() applies to the library view, factored out so the
+  // pack button cannot drift from what is on screen.
+  const q=document.getElementById('q').value.trim().toLowerCase();
+  let l=D.cards;
+  if(q)l=l.filter(c=>(c.name+' '+(c.hook||'')+' '+c.key).toLowerCase().includes(q));
+  return l;
+}
+function visible_keys(){ return current_list().map(c=>c.key); }
+function pack_name(){
+  // Name the pack after the shelf when every visible card shares one subject,
+  // else after the search, else just 'skills'.
+  const l=current_list(), subs=new Set(l.map(c=>c.subject||'unsorted'));
+  if(subs.size===1) return [...subs][0];
+  const q=document.getElementById('q').value.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-');
+  return q || 'skills';
+}
 function render(){const m=document.getElementById('main');
- if(V==='library'){const q=document.getElementById('q').value.trim().toLowerCase();
-  let l=D.cards;if(q)l=l.filter(c=>(c.name+' '+(c.hook||'')+' '+c.key).toLowerCase().includes(q));
+ document.getElementById('packwrap').style.display = (V==='library') ? '' : 'none';
+ if(V==='library'){
+  let l=current_list();
   m.innerHTML='<div class="muted">'+D.stats.total+' cards · '+D.stats.pinned+
    ' pinned · '+D.stats.drifted+' drifted · '+(D.stats.with_local||0)+
    ' with a local checkout</div>'+shelves(l);}
@@ -428,6 +489,52 @@ def make_handler(cfg):
                     'warnings': cards.serve_warnings(c, cfg.get('drift_ttl_days', 7)),
                     'skill': emit.render(c, cfg),
                 }, default=str).encode(), 'application/json')
+            if u.path == '/api/pack':
+                # Build a skill pack and hand back the tarball itself, so a user
+                # can take a domain's tools away in one file. Same code path as
+                # tools/skillpack.py, so the download matches the CLI's output.
+                import tempfile
+                keys = [k for k in (q.get('key') or []) if k]
+                subject = (q.get('subject') or [''])[0]
+                tier_filter = [t for t in (q.get('tier') or []) if t]
+                machine = (q.get('machine') or ['aurora'])[0]
+                if subject and not keys:
+                    keys = [c['key'] for c in store.read_cards(cfg)
+                            if subject in (c.get('subjects') or [])]
+                if not keys:
+                    return self._send(
+                        b'{"error":"give at least one key= or a subject= that matches cards"}',
+                        'application/json')
+                if tier_filter:
+                    # Filter BEFORE building, so an excluded tool is absent from the
+                    # pack rather than present-but-unlisted.
+                    keys = [k for k in keys
+                            if (c := store.get(cfg, k))
+                            and pack.tier_of(c, machine) in tier_filter]
+                    if not keys:
+                        return self._send(
+                            json.dumps({'error': 'no card matched that tier',
+                                        'tiers': pack.ORDER}).encode(),
+                            'application/json')
+                name = subject or 'skills'
+                with tempfile.TemporaryDirectory() as td:
+                    r = pack.build(cfg, keys, pathlib.Path(td) / name, name=name,
+                                   machine=machine, tarball=True)
+                    blob = pathlib.Path(r['tarball']).read_bytes()
+                    # Take the name pack.build actually chose rather than
+                    # rebuilding it here, or the two drift apart.
+                    fname = pathlib.Path(r['tarball']).name
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/gzip')
+                self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
+                # The manifest rides along in headers so a caller sees what it got
+                # without unpacking: a pack short of what was asked for must say so.
+                self.send_header('X-Pack-Tools', str(r['tools']))
+                self.send_header('X-Pack-Tiers', json.dumps(r['by_tier']))
+                self.send_header('X-Pack-Missing', json.dumps(r['missing']))
+                self.send_header('Content-Length', str(len(blob)))
+                self.end_headers()
+                return self.wfile.write(blob)
             if u.path == '/api/apis':
                 corpus = store.read_cards(cfg)
                 rows = []
