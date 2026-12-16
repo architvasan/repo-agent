@@ -68,6 +68,17 @@ def norm_key(card: dict) -> str:
     if origin:
         return f'{kind}:{origin}'
     name = (card.get('name') or '').strip().lower()
+    if not name:
+        # A card with neither origin nor name has no identity. Returning
+        # "git:name:" for it sent every such write to ONE shared phantom card:
+        # a partial update that omitted `name` (legal everywhere else, since
+        # _merge fills gaps from the stored card) was silently re-keyed off its
+        # own card, upsert reported success, and the annotation was findable
+        # only by grepping the JSONL. Fail loudly instead; a caller updating an
+        # existing card can always pass the key's own name.
+        raise ValueError(
+            f'cannot key a card with neither origin nor name: {dict(card, platforms="...")!r}. '
+            'A partial update of a name-keyed card must carry its name.')
     return f'{kind}:name:{name}'
 
 
