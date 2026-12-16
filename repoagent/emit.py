@@ -33,20 +33,42 @@ def _root_rules(cfg):
     silently becomes ${PROJECT_ROOT} while the other becomes the install root."""
     if not cfg:
         return []
-    root = (cfg.get('software_root') or '').rstrip('/')
-    var = cfg.get('software_root_var') or 'REPOAGENT_SOFTWARE_ROOT'
-    if not root:
-        return []
-    spellings = {root}
-    m = re.match(r'^/flare/(.+)$', root)
-    if m:
-        spellings.add(f'/lus/flare/projects/{m.group(1)}')
-    m = re.match(r'^/lus/flare/projects/(.+)$', root)
-    if m:
-        spellings.add(f'/flare/{m.group(1)}')
-    # longest first, so a prefix never shadows the fuller spelling
-    return [(re.compile(re.escape(s)), '${' + var + '}')
-            for s in sorted(spellings, key=len, reverse=True)]
+    # Both CONFIGURED roots need this, not just the install root. project_root
+    # was spelled only one way here, so a card naming the other spelling fell
+    # through to the generic /flare/<proj> rule and shipped as an undefined
+    # ${LOAM_SOFTWARE_ROOT} with its real path withheld -- 13 packed cards, each
+    # one unfollowable. A drilled agent hit this live: the chai-lab card pointed
+    # at ${PROJECT_ROOT}/agentic_campaign_09_26/.../models/chai, the variable was
+    # empty, and the agent spent three steps guessing paths and running `find`
+    # over a Lustre tree for weights the card already knew the location of.
+    # Verified by comparing inodes on the machine itself: the short and long
+    # spellings of a project directory resolve to ONE directory, so a card using
+    # either must reach the same variable.
+    pairs = [
+        (cfg.get('software_root'),
+         cfg.get('software_root_var') or 'REPOAGENT_SOFTWARE_ROOT'),
+        (cfg.get('project_root'),
+         cfg.get('project_root_var') or 'PROJECT_ROOT'),
+    ]
+    rules = []
+    for raw, var in pairs:
+        root = (raw or '').rstrip('/')
+        if not root:
+            continue
+        spellings = {root}
+        m = re.match(r'^/flare/(.+)$', root)
+        if m:
+            spellings.add(f'/lus/flare/projects/{m.group(1)}')
+        m = re.match(r'^/lus/flare/projects/(.+)$', root)
+        if m:
+            spellings.add(f'/flare/{m.group(1)}')
+        for sp in spellings:
+            rules.append((sp, var))
+    # Longest first ACROSS BOTH roots: software_root usually sits inside
+    # project_root, so sorting per-root would let the shorter project spelling
+    # claim a path that belongs to the install root.
+    rules.sort(key=lambda r: len(r[0]), reverse=True)
+    return [(re.compile(re.escape(sp)), '${' + var + '}') for sp, var in rules]
 
 
 # (pattern, replacement) - replacement is an env var the campaign already sets.
@@ -253,6 +275,38 @@ def _root_exports(block, cfg) -> list[str]:
             out.append(f'export {name}=@@ROOTVAL:{name}@@')
     return out
 
+
+# Machine-level accelerator facts. A card describes a TOOL; which accelerator the
+# machine has is the same for every card on it, so no card said it -- and a drilled
+# agent on an Intel machine reached for `nvidia-smi` at step 14 and learnt nothing.
+# 28 of 33 tier-3 packed cards named nothing about the accelerator. The failure is
+# quiet and expensive: torch.cuda.is_available() returns False on this hardware, so
+# a tool "works" on CPU at a fraction of the speed and nothing reports an error.
+ACCELERATOR = {
+    'aurora': (
+        'Intel Data Center GPU Max (Ponte Vecchio). **There is no CUDA here.**\n\n'
+        '- 6 GPUs x 2 tiles = **12 tiles per node** under '
+        '`ZE_FLAT_DEVICE_HIERARCHY=FLAT`; pin one rank per tile with '
+        '`ZE_AFFINITY_MASK`.\n'
+        '- In PyTorch use **`torch.xpu`**, not `torch.cuda`: `torch.xpu.device_count()`\n'
+        '- To inspect devices use **`xpu-smi`** or **`sycl-ls`**. `nvidia-smi` is not '
+        'installed and its absence says nothing about the GPUs.\n'
+        '- `torch.cuda.is_available()` returns False on working hardware. Code that '
+        'branches on it falls back to CPU silently -- no error, just a tool that '
+        'appears to run and takes orders of magnitude longer.\n'
+    ),
+}
+
+
+def _accelerator_note(machine: str, cfg=None) -> str:
+    """One short block of machine truth, so a card does not have to repeat it and
+    a reader does not have to discover it by running the wrong tool."""
+    text = ((cfg or {}).get('accelerator_notes') or {}).get(machine) \
+        or ACCELERATOR.get(machine)
+    if not text:
+        return ''
+    return f'**Accelerator on {machine}:** {text}\n'
+
 def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     ttl = (cfg.get('drift_ttl_days') if cfg else 7) or 7
     warn = cards.serve_warnings(card, ttl)
@@ -414,6 +468,9 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                 out.append(f"Use the machine-specific fork `{p['fork']}`, not upstream.\n")
             if p.get('modules'):
                 out.append('```bash\n' + '\n'.join(p['modules']) + '\n```\n')
+            acc = _accelerator_note(name, cfg)
+            if acc:
+                out.append(acc)
             if p.get('env'):
                 # Root exports belong HERE too, not only on the install block.
                 # _root_exports was called at exactly one site -- install -- so a
