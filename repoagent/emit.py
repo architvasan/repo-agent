@@ -364,11 +364,21 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                 # Before the commands, not after: an agent that reads top-down
                 # must learn the recipe is known-broken BEFORE it starts copying
                 # steps out of the code block below.
-                out.append('> **DOES NOT INSTALL ON THIS MACHINE.** '
-                           + p['blocked'].strip().replace('\n', '\n> ')
-                           + '\n>\n> The commands below are kept so the failure is '
-                             'reproducible and so any later fix starts from them. Do not '
-                             'spend a queue slot on them expecting them to work.\n')
+                # 'does not install' is a MEASUREMENT. Asserting it over a recipe
+                # nobody ran is the same species of false claim this corpus exists
+                # to stop, and it contradicted the card's own text, which said
+                # NOT RUN HERE one sentence later.
+                if (p.get('blocked_kind') or 'failed') == 'not_tried':
+                    head, tail = ('> **NOT TRIED ON THIS MACHINE.** ',
+                                  '\n>\n> The commands below are the method as the project '
+                                  'states it. Nobody has run them here, so they are '
+                                  'UNVERIFIED -- not known-broken, and not known-good.\n')
+                else:
+                    head, tail = ('> **DOES NOT INSTALL ON THIS MACHINE.** ',
+                                  '\n>\n> The commands below are kept so the failure is '
+                                  'reproducible and so any later fix starts from them. Do not '
+                                  'spend a queue slot on them expecting them to work.\n')
+                out.append(head + p['blocked'].strip().replace('\n', '\n> ') + tail)
             # Filter through the stoplist BEFORE rendering. Making this field
             # visible turned dormant junk into an instruction: `reduce` carried
             # ['command_line', 'libtbx_refresh', 'update_het_dict', '__init__']

@@ -103,6 +103,11 @@ def platform_entry(**kw) -> dict:
         # field so the two claims can never be mistaken for each other.
         'reference_env': None,   # {path, python, packages, observed_at, note}
         'blocked': '',           # known-broken here, and why; rendered BEFORE the recipe
+        # Why it is blocked, which is NOT the same fact as that it is blocked.
+        # 'failed'    -- it was run here and it failed; the text says how.
+        # 'not_tried' -- it was never run here. Saying 'does not install' about
+        #                this is a claim nobody earned.
+        'blocked_kind': 'failed',
         'notes': '',
         'source': None,          # where the recipe was harvested from
         'weights': None,         # see weights_spec(); None means NOT YET ASSESSED
