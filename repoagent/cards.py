@@ -323,6 +323,47 @@ def embed_text(card: dict) -> str:
     return '\n'.join(p for p in parts if p.strip())
 
 
+def same_commit(a: str | None, b: str | None) -> bool:
+    """True when two sha strings name the same commit.
+
+    A verification may record an ABBREVIATED sha while the card pins the full
+    40-character one. Comparing those with `!=` reported a fresh verification as
+    stale, and because the warning then truncated BOTH to 12 characters for
+    display it read:
+
+        "proven against sha aaccdd2ad072, but this card is now pinned at
+         aaccdd2ad072. Treat it as unverified."
+
+    -- telling an agent to distrust a tool that had just been proven on a real
+    run, with two identical shas as the evidence. Inverting a true verification
+    is the worst failure this corpus can have, so a prefix counts as a match.
+
+    Below 7 characters an abbreviation is not specific enough to identify a
+    commit, so it is treated as a MISMATCH rather than a match: a false stale
+    warning is recoverable, a false "verified" is not.
+    """
+    a = (a or '').strip().lower()
+    b = (b or '').strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= 7 and long_.startswith(short)
+
+
+def _distinguishing_len(a: str, b: str, floor: int = 12) -> int:
+    """How many characters of two shas must be shown for them to look different.
+
+    Truncating both to a fixed 12 can print two DIFFERENT shas identically,
+    which is how the stale warning came to contradict itself on screen.
+    """
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return max(floor, i + 1)
+    return max(floor, min(len(a), len(b)))
+
+
 def serve_warnings(card: dict, ttl_days: int = 7) -> list[str]:
     """Warnings that MUST reach the weak agent as prose. It will not infer
     caution from `drifted: true` (DESIGN.md -> Freshness)."""
@@ -348,11 +389,13 @@ def serve_warnings(card: dict, ttl_days: int = 7) -> list[str]:
             continue
         if isinstance(v, dict):
             if v.get('sha') and card.get('pinned_sha') and \
-                    v['sha'] != card['pinned_sha']:
+                    not same_commit(v['sha'], card['pinned_sha']):
+                # Show enough of each sha to actually tell them apart.
+                n = _distinguishing_len(v['sha'], card['pinned_sha'])
                 w.append(
                     f"STALE VERIFICATION: the {name} recipe was proven against "
-                    f"sha {v['sha'][:12]}, but this card is now pinned at "
-                    f"{card['pinned_sha'][:12]}. Treat it as unverified.")
+                    f"sha {v['sha'][:n]}, but this card is now pinned at "
+                    f"{card['pinned_sha'][:n]}. Treat it as unverified.")
             if int(v.get('tier') or 0) < MAX_REACHABLE_TIER:
                 partial.append((name, v))
     if stale:
