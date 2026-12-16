@@ -218,6 +218,34 @@ def _superseded_warning(card: dict, corpus: list[dict] | None) -> str:
             'or the corpus before installing this one.')
 
 
+
+def _root_exports(block, cfg) -> list[str]:
+    """The export lines a command block needs before it will run.
+
+    The recipes are stored in a PORTABLE form, spelled ${REPOAGENT_SOFTWARE_ROOT}
+    so a card is not welded to one machine. Nothing ever told the reader to define
+    it. 41 of the pack's skills referenced the variable and ZERO defined it, so a
+    copied block died on `REPOAGENT_SOFTWARE_ROOT: unbound variable` -- which is
+    exactly what happened when a model was finally given a shell and asked to
+    follow a card: it failed on its first command and spent the rest of its budget
+    guessing at the filesystem.
+    """
+    if not cfg:
+        return []
+    text = '\n'.join(block if isinstance(block, list) else [str(block)])
+    out = []
+    for var, key in (('software_root_var', 'software_root'),
+                     ('project_root_var', 'project_root')):
+        name = cfg.get(var) or ('REPOAGENT_SOFTWARE_ROOT' if var == 'software_root_var'
+                                else 'PROJECT_ROOT')
+        val = (cfg.get(key) or '').rstrip('/')
+        if val and ('${' + name + '}') in text:
+            # A sentinel: body() parameterizes the whole document at the end,
+            # which would rewrite this literal path straight back into
+            # ${NAME} and leave `export NAME=${NAME}`, assigning nothing.
+            out.append(f'export {name}=@@ROOTVAL:{name}@@')
+    return out
+
 def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     ttl = (cfg.get('drift_ttl_days') if cfg else 7) or 7
     warn = cards.serve_warnings(card, ttl)
@@ -437,10 +465,8 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                 # and were previously known only to build_script().
                 out.append('**To run this yourself:**\n')
                 out.append('1. Pick a writable directory with room for source '
-                           'trees and virtualenvs, and export it:\n')
-                root_var = '${REPOAGENT_SOFTWARE_ROOT}'
-                out.append('```bash\nexport REPOAGENT_SOFTWARE_ROOT=/your/writable/path\n```\n'
-                           if root_var in '\n'.join(p['install']) else '')
+                           'trees and virtualenvs. The `export` at the top of the '
+                           'block below is where it goes -- edit that one line.\n')
                 out.append('2. Run the steps below as **one bash script**, not line by '
                            'line: a `source .../activate` in one shell does not '
                            'reach the next. Keep `set -u` OFF across the `module` '
@@ -458,7 +484,15 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
                     out.append('3. This card records no import name, so there is no '
                                'generic success check: read the steps and decide '
                                'what proves it for you.\n')
-                out.append('```bash\n' + '\n'.join(p['install']) + '\n```\n')
+                # Prepend the export, or the first line of this block fails.
+                ex = _root_exports(p['install'], cfg)
+                out.append('```bash\n' + '\n'.join(ex + list(p['install'])) + '\n```\n')
+                if ex:
+                    out.append('The `export` line above is part of the recipe, not '
+                               'decoration: the commands spell their paths with '
+                               '`${...}` so this card is not welded to one machine, '
+                               'and without it the very first command fails with '
+                               '`unbound variable`.\n')
                 if p.get('install_literal') and p['install_literal'] != p['install']:
                     out.append('The form above is portable. The form actually proven '
                                'on this machine used real absolute paths; ask the '
@@ -505,7 +539,39 @@ def body(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
         out.append(f"- Found via {prov['paper_count']} paper(s) in the knowledge graph; "
                    f"first evidence: {prov.get('evidence')}")
     out.append('')
-    return parameterize('\n'.join(out), cfg)
+    text = parameterize('\n'.join(out), cfg)
+    # ${PROJECT_ROOT} and friends are REDACTIONS, not variables with values: the
+    # parameterizer rewrites project paths so a shared skill does not publish
+    # somebody's directory layout. There is nothing to export -- but a reader who
+    # is not told that sees `export HF_HOME=${PROJECT_ROOT}/...` and gets an
+    # unbound variable, so say plainly that the value was withheld on purpose and
+    # what to put there.
+    redacted = sorted({v for v in re.findall(r'\$\{([A-Z_]+)\}', text)
+                       if f'export {v}=' not in text
+                       and v not in ('HOME', 'USER', 'PATH', 'PWD', 'TMPDIR',
+                                     'PYTHONPATH', 'LD_LIBRARY_PATH', 'SHELL',
+                                     'HOSTNAME', 'CUDA_VISIBLE_DEVICES')})
+    if redacted:
+        names = ', '.join(f'`${{{v}}}`' for v in redacted)
+        one = len(redacted) == 1
+        text += ('\n## Values withheld from this card\n\n'
+                 f'{names} {"is NOT a variable" if one else "are NOT variables"} you '
+                 f'can export -- no value for {"it" if one else "them"} is recorded '
+                 f'here. {"It stands" if one else "They stand"} where a real path or '
+                 'account name was removed, so this card can be shared without '
+                 'publishing somebody\'s directory layout or allocation. Substitute '
+                 f'your own before running anything that uses {"it" if one else "them"}'
+                 '; a command containing one fails with `unbound variable` if you '
+                 'paste it as-is.\n')
+    # Now put the real paths into the export lines, after parameterize can no
+    # longer undo them.
+    for var, key in (('software_root_var', 'software_root'),
+                     ('project_root_var', 'project_root')):
+        name = (cfg or {}).get(var) or ('REPOAGENT_SOFTWARE_ROOT'
+                                        if var == 'software_root_var' else 'PROJECT_ROOT')
+        val = ((cfg or {}).get(key) or '').rstrip('/')
+        text = text.replace(f'@@ROOTVAL:{name}@@', val)
+    return text
 
 
 
