@@ -201,11 +201,25 @@ def _cmd_gap(cfg, a):
         return 0
     if a.action == 'propose':
         rows = gaps_mod.read_requests(cfg)
+        # --by on propose is the PROPOSER, not the requester. Filtering the
+        # requests by it meant nobody could propose a repository for SOMEONE
+        # ELSE's request -- which is the main intended flow: a human asks for a
+        # capability, an agent finds a candidate. `gap request X --by human`
+        # then `gap propose X --by claude` reported "no request for X" while
+        # `gap list` showed it sitting right there, which reads as data loss.
+        # Narrow by who asked with --requester instead.
+        want_req = (getattr(a, 'requester', '') or '').strip()
         match = [r for r in rows if r['capability'] == a.capability
-                 and (not a.by or r['requester'] == a.by)]
+                 and (not want_req or r['requester'] == want_req)]
         if not match:
-            raise SystemExit(f'no request for {a.capability!r}; `gap request` it first, '
-                             'so the record says who needs it')
+            known = sorted({r['capability'] for r in rows})
+            raise SystemExit(
+                f'no request for {a.capability!r}; `gap request` it first, so the '
+                'record says who needs it.'
+                + (f' Requested so far: {", ".join(known)}' if known else '')
+                + ('. A request EXISTS under a different requester; drop '
+                   '--requester or match it.' if any(
+                       r['capability'] == a.capability for r in rows) else ''))
         req = gaps_mod.propose(match[0], a.origin, by=a.by or match[0]['requester'],
                                rationale=a.why or '')
         gaps_mod.upsert(cfg, req)
@@ -566,6 +580,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('capability', nargs='?', default='')
     s.add_argument('--by', default='', help='who is asking or acting (required to request)')
     s.add_argument('--origin', default='', help='repository, for propose')
+    s.add_argument('--requester', default='',
+                   help="narrow to requests from this person "
+                        "(propose); --by stays the proposer")
     s.add_argument('--prompt', default='', help='the prompt that exposed the gap')
     s.add_argument('--why', default='', help='rationale, or failure detail')
     s.add_argument('--evidence', default='', help='log path or job id, for installed')

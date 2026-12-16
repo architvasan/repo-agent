@@ -99,6 +99,26 @@ def test_history_records_each_transition():
     assert states == ['requested', 'candidate', 'installed'], states
 
 
+
+def test_anyone_can_propose_for_someone_elses_request():
+    """A person asks for a capability; an AGENT finds a candidate for it.
+
+    That is the main intended flow, and it was impossible: the propose branch
+    filtered requests by `requester == --by`, so `gap request X --by human` then
+    `gap propose X --by claude` answered "no request for X" while `gap list`
+    showed it. --by on propose names the PROPOSER; it is not a filter.
+    """
+    req = gaps.request('macrocyclisation', requester='human-asker',
+                       why='nothing here closes a peptide ring')
+    assert req['requester'] == 'human-asker'
+    out = gaps.propose(req, origin='github.com/example/cyclicpep', by='claude',
+                       rationale='implements it with a published benchmark')
+    assert out['candidate']['proposed_by'] == 'claude', \
+        'the proposer is recorded as the proposer'
+    assert out['requester'] == 'human-asker', \
+        'and the original requester is NOT overwritten by the proposer'
+
+
 if __name__ == '__main__':
     fns = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
     bad = 0
