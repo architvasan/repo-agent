@@ -146,7 +146,18 @@ def _merge(old: dict, new: dict) -> dict:
             for pname, pentry in (v or {}).items():
                 base = dict(merged.get(pname) or _cards.platform_entry())
                 for kk, vv in (pentry or {}).items():
-                    if vv not in (None, '', [], {}):
+                    # CLEAR is honoured INSIDE a platform too, not only at the
+                    # card's top level. Without this a per-platform verdict could
+                    # never be retracted: `blocked` on openmm/openmm said "not an
+                    # installable Python package", which stopped being true the
+                    # moment a cmake+wrapper recipe built OpenMM 8.2.0 with a
+                    # working OpenCL platform -- and neither pop() nor writing ''
+                    # could remove it, because both look like "no new value".
+                    # Retraction must be EXPLICIT (this sentinel), never a
+                    # side effect of an empty field.
+                    if vv == CLEAR:
+                        base[kk] = '' if isinstance(base.get(kk), str) else None
+                    elif vv not in (None, '', [], {}):
                         base[kk] = vv
                 merged[pname] = base
             out[k] = merged

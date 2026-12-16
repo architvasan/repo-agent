@@ -96,11 +96,12 @@ def platform_entry(**kw) -> dict:
         'install': [],           # PORTABLE form: ${VARS}, emitted into skill bodies
         'install_literal': [],   # the form actually proven, with real paths
         'verified_on': None,     # structured; only a real run may write it
-        # The card's OWN success check, for software where an import proves
-        # nothing. {'cmd': ..., 'expect': ..., 'why': ...}: the probe runs cmd on
-        # the node and requires `expect` in its output. Authoritative when set --
-        # imports alone cannot verify such a card.
-        'verify_cmd': None,
+        # An environment the USER already had on this machine, observed read-only.
+        # It informs a recipe (these versions demonstrably coexist here) but is
+        # NEVER a verification: it carries no sha, so it cannot say WHAT was
+        # installed, only that something by that name works. Kept in its own
+        # field so the two claims can never be mistaken for each other.
+        'reference_env': None,   # {path, python, packages, observed_at, note}
         'blocked': '',           # known-broken here, and why; rendered BEFORE the recipe
         'notes': '',
         'source': None,          # where the recipe was harvested from
