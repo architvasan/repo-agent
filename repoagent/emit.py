@@ -354,6 +354,7 @@ def body(card: dict, cfg=None) -> str:
                                f"curator's machine at `{(r.get('paths') or ['?'])[0]}`. "
                                'That is evidence the software runs there; it carries '
                                'no commit, so it cannot tell you WHAT was installed.\n')
+            out.extend(_weights_block(p.get('weights')))
             if p.get('notes'):
                 out.append(p['notes'] + '\n')
         out.append('')
@@ -390,6 +391,64 @@ def body(card: dict, cfg=None) -> str:
     out.append('')
     return parameterize('\n'.join(out), cfg)
 
+
+
+
+def _human_bytes(n: int) -> str:
+    """A 26 MiB weight set printed as "0.0 GiB" reads as "no weights", which is
+    the opposite of what the field is for."""
+    for unit, size in (('TiB', 2**40), ('GiB', 2**30), ('MiB', 2**20), ('KiB', 2**10)):
+        if n >= size:
+            return f'{n / size:.1f} {unit}'
+    return f'{n} B'
+
+def _weights_block(w: dict | None) -> list[str]:
+    """Render what the tool needs BESIDES its code.
+
+    An install that imports is not an install that runs. This block exists so an
+    agent reading the skill learns, before it queues anything, whether the
+    checkpoints are already on disk, must be fetched, or were never assessed --
+    and in the last case that silence is NOT a guarantee that none are needed.
+    """
+    if not w or not any(w.get(k) for k in ('required', 'source', 'download', 'observed', 'why')):
+        return []
+    out = ['**Model weights**\n']
+    obs = w.get('observed') or {}
+    req = w.get('required')
+
+    if req is False:
+        out.append('None needed. ' + (w.get('why') or '').strip() + '\n')
+        return out
+    if req is None:
+        out.append('> NOT ASSESSED: nobody has checked whether this tool needs weights. '
+                   'Treat that as unknown, not as "none required", and check before you '
+                   'queue a run.\n')
+
+    if obs:
+        out.append(f"Already on disk{f" ({_human_bytes(obs['bytes'])})" if obs.get('bytes') else ''}"
+                   f": `{obs['path']}`\n")
+        out.append(f"> Measured with `{obs.get('tool_used') or 'du'}` on "
+                   f"{obs.get('host')} at {obs.get('checked_on')}. Weights get deleted; "
+                   f"if that path is gone, fetch them with the command below rather than "
+                   f"assuming this line is still true.\n")
+    if w.get('env'):
+        out.append('Point the tool at them:\n')
+        out.append('```bash\n' + '\n'.join(
+            f'export {k}={v}' for k, v in w['env'].items()) + '\n```\n')
+    if w.get('download'):
+        out.append(('Fetch them yourself' if not obs else 'If they are missing, fetch them')
+                   + (f" (~{w['approx_size']})" if w.get('approx_size') else '') + ':\n')
+        out.append('```bash\n' + w['download'].strip() + '\n```\n')
+        if not w.get('download_literal'):
+            out.append('> This download command comes from the project\'s own docs and has '
+                       'NOT been run by the curator. Expect to adjust paths.\n')
+    if w.get('source') and not w.get('download'):
+        out.append(f"Source: {w['source']}\n")
+    if w.get('gated'):
+        out.append('> Gated: needs a token or a licence acceptance before it will download.\n')
+    if w.get('why') and req is not False:
+        out.append(f"Without them: {w['why']}\n")
+    return out
 
 def render(card: dict, cfg=None, corpus: list[dict] | None = None) -> str:
     return frontmatter(card, cfg, corpus) + '\n\n' + body(card, cfg)

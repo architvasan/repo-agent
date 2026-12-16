@@ -105,9 +105,52 @@ def platform_entry(**kw) -> dict:
         'blocked': '',           # known-broken here, and why; rendered BEFORE the recipe
         'notes': '',
         'source': None,          # where the recipe was harvested from
+        'weights': None,         # see weights_spec(); None means NOT YET ASSESSED
     }
     e.update(kw)
     return e
+
+
+def weights_spec(**kw) -> dict:
+    """What a tool needs BESIDES its code, and whether it is already on disk.
+
+    A verified card proves the code imports. It says nothing about the 109 GB of
+    ESM checkpoints or the 9.1 GB RFD4 snapshot the tool cannot run without, so
+    an agent handed a verified card could still burn a queue slot discovering
+    there are no weights. This records the data as explicitly as the code.
+
+    `required` is THREE-STATE and defaults to None = NOT ASSESSED. Absence of
+    evidence is not evidence a tool needs nothing: only 121 of 399 cards carry
+    README text, so a detector that wrote False on silence would assert for 278
+    cards a fact it never checked. False means someone established there are no
+    weights; None means nobody has looked.
+
+    `observed` follows the verified_on rule -- only a real filesystem check on a
+    named host may write it, because "the weights are there" is exactly the kind
+    of claim that rots when someone clears a scratch directory.
+    """
+    w = {
+        'required': None,        # True / False / None = NOT ASSESSED
+        'why': '',               # what fails without them
+        'source': '',            # HF repo id, URL, Zenodo DOI, or a script path
+        'source_kind': '',       # hf | url | zenodo | script | gated | bundled
+        'gated': None,           # needs a token or a licence click
+        'download': '',          # PORTABLE command, for an agent to run LATER
+        'download_literal': '',  # the form actually proven, with real paths
+        'approx_size': '',       # as CLAIMED by the docs, until observed says otherwise
+        'dest': '',              # where the recipe would put them
+        'env': {},               # vars that point at them, e.g. HF_HOME
+        'observed': None,        # MEASURED only: see weights_observed()
+    }
+    w.update(kw)
+    return w
+
+
+def weights_observed(*, path: str, bytes_: int | None, host: str,
+                     checked_on: str, tool_used: str = 'du -sh') -> dict:
+    """Proof that weights are on disk RIGHT NOW, on a named host."""
+    return {'path': path, 'bytes': bytes_, 'host': host,
+            'checked_on': checked_on, 'tool_used': tool_used}
 
 
 def verification(*, machine_class: str, queue: str | None, host: str | None,
