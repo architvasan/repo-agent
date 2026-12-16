@@ -14,8 +14,8 @@ from pathlib import Path
 
 from . import api as api_mod, campaigns as campaigns_mod, cards, install as install_mod, servers as servers_mod, \
     subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
-from . import gaps as gaps_mod
 from . import sources
+from . import gaps as gaps_mod
 
 
 def _out(obj, pretty=True) -> int:
@@ -149,6 +149,14 @@ def cmd_find(cfg, a):
                               allow_live=not a.no_live))
 
 
+def cmd_serve(cfg, a):
+    res = retrieve.serve(cfg, a.key, agent=a.agent, task=a.task or '')
+    if a.raw and res.get('ok'):
+        sys.stdout.write(res['skill'])
+        return 0
+    return _out(res)
+
+
 def cmd_gap(cfg, a):
     """Request a tool for a missing capability, propose one, or record an install.
 
@@ -220,14 +228,6 @@ def _cmd_gap(cfg, a):
         print('  ' + req['installed']['note'])
         return 0
     raise SystemExit(f'unknown action {a.action!r}')
-
-
-def cmd_serve(cfg, a):
-    res = retrieve.serve(cfg, a.key, agent=a.agent, task=a.task or '')
-    if a.raw and res.get('ok'):
-        sys.stdout.write(res['skill'])
-        return 0
-    return _out(res)
 
 
 def cmd_emit(cfg, a):
