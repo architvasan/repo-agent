@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import api as api_mod, campaigns as campaigns_mod, cards, install as install_mod, servers as servers_mod, \
     subjects as subjects_mod, tokens as tokens_mod, config, docs as docs_mod, drift, emit, gh, hpcverify, index, retrieve, store, usagelog
+from . import drills as drills_mod
 from . import sources
 
 
@@ -295,6 +296,55 @@ def cmd_api(cfg, a):
 
 
 
+def cmd_drill(cfg, a):
+    """Tag-team skill drills: a weaker model tries to USE a skill, Claude fixes
+    the card, a FRESH agent tries again.
+
+    Reviewing a card cannot reveal what the card fails to SAY -- only an agent
+    trying to use it finds a defect of omission. Hence the loop.
+    """
+    known = [m.strip() for m in (getattr(a, 'known_models', '') or '').split(',')
+             if m.strip()]
+    if a.action == 'start':
+        if not a.skill:
+            raise SystemExit('--skill is required to start a drill')
+        return _out(drills_mod.start(cfg, a.skill, a.model or '',
+                                     machine=a.machine or 'aurora',
+                                     requester=a.requester or '',
+                                     known_models=known))
+    if a.action == 'attempt':
+        if not a.id:
+            raise SystemExit('--id is required')
+        return _out(drills_mod.record_attempt(
+            cfg, a.id, steps=int(a.steps or 0), state=a.state or 'no_verdict',
+            transcript=a.transcript or '', evidence=a.evidence or '',
+            problems=a.problems or '', card_sha=a.card_sha or ''))
+    if a.action == 'review':
+        if not (a.id and a.attempt):
+            raise SystemExit('--id and --attempt are required to review')
+        return _out(drills_mod.review_attempt(
+            cfg, a.id, int(a.attempt), a.verdict or 'unreviewed', a.note or ''))
+    if a.action == 'fix':
+        if not (a.id and a.what):
+            raise SystemExit('--id and --what are required to record a fix')
+        return _out(drills_mod.record_fix(
+            cfg, a.id, what=a.what, why=a.why or '', by=a.by or 'claude',
+            after_attempt=int(a.attempt or 0)))
+    if a.action == 'close':
+        return _out(drills_mod.close(cfg, a.id, a.note or ''))
+    if a.action == 'model':
+        # Check a loosely-typed model name WITHOUT opening a drill.
+        return _out(drills_mod.resolve_model(a.model or '', known))
+    data = drills_mod.load(cfg)
+    rows = data.get('drills', [])
+    if a.id:
+        rows = [d for d in rows if d.get('id') == a.id]
+    return _out({'drills': [
+        {'id': d['id'], 'skill': d['skill_key'], 'model': d['model'],
+         'machine': d.get('machine'), 'opened': d.get('opened'),
+         'closed': d.get('closed'), 'progress': drills_mod.progress(d)}
+        for d in rows], 'unreadable': data.get('unreadable')})
+
 def cmd_campaign(cfg, a):
     """Campaign-scoped skills: name the tools, export only those."""
     if a.new:
@@ -572,6 +622,38 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--members', help='comma-separated card keys')
     s.add_argument('--subjects', help='comma-separated shelves to include wholesale')
     s.set_defaults(fn=cmd_campaign)
+
+    s = sub.add_parser(
+        'drill',
+        help='tag-team a skill: weak model tries it, Claude fixes the card')
+    s.add_argument('action', nargs='?', default='list',
+                   choices=['start', 'attempt', 'review', 'fix', 'close',
+                            'model', 'list'])
+    s.add_argument('--id', help='drill id, e.g. drill-0001')
+    s.add_argument('--skill', help='card key to drill')
+    s.add_argument('--model', help='model name; loose spelling is resolved')
+    s.add_argument('--known-models', dest='known_models', default='',
+                   help='comma-separated names to resolve --model against')
+    s.add_argument('--machine', default='aurora')
+    s.add_argument('--requester', default='')
+    s.add_argument('--steps', default='0')
+    s.add_argument('--state', choices=list(drills_mod.ATTEMPT_STATES),
+                   help="the AGENT's own claim about its attempt")
+    s.add_argument('--verdict', choices=list(drills_mod.VERDICTS),
+                   help="a READER's conclusion, recorded separately")
+    s.add_argument('--attempt', help='attempt number')
+    s.add_argument('--transcript', default='')
+    s.add_argument('--evidence', default='')
+    s.add_argument('--problems', default='',
+                   help='what the agent said was wrong with the skill')
+    s.add_argument('--card-sha', dest='card_sha', default='',
+                   help='sha of the card text the agent read; without it a later '
+                        'reader cannot tell a card fix from run-to-run variance')
+    s.add_argument('--what', default='')
+    s.add_argument('--why', default='')
+    s.add_argument('--by', default='claude')
+    s.add_argument('--note', default='')
+    s.set_defaults(fn=cmd_drill)
 
     s = sub.add_parser('subjects', help='library shelves; classify cards into them')
     s.add_argument('keys', nargs='*', help='limit --classify to these cards')
