@@ -35,7 +35,18 @@ REQUIRED_TOOLS = ('register_tool', 'run_code', 'write_files', 'inspect_filesyste
 # things that are not importable modules of the project itself.
 NOT_A_MODULE = {'tests', 'test', 'docs', 'doc', 'examples', 'example', 'scripts',
                 'script', 'setup', 'build', 'benchmarks', 'benchmark', 'notebooks',
-                'data', 'assets', 'tools', 'src', 'bin', 'main'}
+                'data', 'assets', 'tools', 'src', 'bin', 'main',
+                # A top-level directory with one of these names is a package's
+                # INTERNALS, not the package. Importing it proves the probe
+                # found a directory, not that the tool installed: kuleshov-group/mdlm
+                # is recorded verified on `models`, and rlabduke/reduce on
+                # `__init__`. 20 cards carry at least one of these as a
+                # candidate import name.
+                'models', 'model', 'utils', 'util', 'config', 'configs', 'core',
+                'common', 'lib', 'libs', 'api', 'app', 'run', 'runner', 'input',
+                'inputs', 'output', 'outputs', 'modules', 'module', 'layers',
+                'dataloader', 'dataset', 'datasets', 'metrics', 'eval',
+                '__init__', 'command_line', 'libtbx_refresh', 'update_het_dict'}
 
 PROBE_TEMPLATE = '''"""RepoAgent tier-1 probe for {card_key}. Generated; do not edit."""
 import importlib, json, os, socket, sys
