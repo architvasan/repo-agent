@@ -429,8 +429,38 @@ def serve_warnings(card: dict, ttl_days: int = 7) -> list[str]:
     if card.get('unresolved'):
         w.append(f"UNRESOLVED: {card['unresolved']}")
     if not card.get('pinned_sha'):
-        w.append('UNVERIFIED: no capability claim in this card has been checked against '
-                 'upstream source. Treat every invocation detail as unconfirmed.')
+        # Two different facts used to share one sentence. No pinned_sha means no
+        # claim was checked against upstream SOURCE -- that is true and worth
+        # saying. "Treat every invocation detail as unconfirmed" is a different
+        # claim, and it is FALSE for a card whose commands were proven by a real
+        # run on a real machine.
+        #
+        # 19 of 33 packed cards that had RUN on an Aurora compute node were
+        # headlined UNVERIFIED under "Read this first". A drilled agent read it,
+        # distrusted working instructions, and said so: "The card is marked
+        # UNVERIFIED and says signatures are not extracted; in practice `fpocket
+        # -f` and `mdpocket -h` both work as documented." Telling a weak agent not
+        # to trust the one thing that IS proven is the opposite of this corpus's
+        # job, and it is the same class of error as claiming false success --
+        # only inverted, and so easier to miss.
+        ran = []
+        for _m, _p in (card.get('platforms') or {}).items():
+            _v = _p.get('verified_on')
+            if isinstance(_v, dict) and (_v.get('tier') or 0) >= 2:
+                ran.append(f"{_m} (tier {_v['tier']})")
+            elif isinstance(_v, str) and _v.strip():
+                ran.append(_m)
+        if ran:
+            w.append('NOT PINNED TO A COMMIT: no capability claim here was checked '
+                     'against upstream source, so a FLAG NAME or SIGNATURE may be '
+                     'stale. The commands themselves are not guesswork: this tool '
+                     'was run on ' + ', '.join(sorted(ran)) + ' and the recipe '
+                     'below is what ran. Trust the recipe; verify flags against '
+                     'the repo.')
+        else:
+            w.append('UNVERIFIED: no capability claim in this card has been checked '
+                     'against upstream source, and no run is recorded on any '
+                     'machine. Treat every invocation detail as unconfirmed.')
     stale, partial = [], []
     for name, p in (card.get('platforms') or {}).items():
         v = p.get('verified_on')
