@@ -12,7 +12,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import (cards, drift, emit, hpcverify, pack, retrieve, servers, store,
+from . import (campaigns as campaigns_mod, cards, drift, emit, hpcverify,
+               install as install_mod, pack, retrieve, servers, store,
                subjects as subjects_mod, usagelog)
 
 try:  # soft on purpose: see the note in gaps.py about stacked PRs
@@ -627,6 +628,70 @@ def make_handler(cfg):
                 return self._send(json.dumps(
                     {'pending': hpcverify.pending(cfg, (q.get('machine') or ['aurora'])[0])},
                     default=str).encode(), 'application/json')
+            if u.path == '/api/campaigns':
+                # (2) Compile the tool list for a campaign. Read-only here: this
+                # reports what a campaign COVERS and which members are proven, so
+                # the split between "in the campaign" and "trustworthy" stays
+                # visible instead of being silently merged.
+                data = campaigns_mod.load(cfg)
+                want = (q.get('name') or [''])[0]
+                if want:
+                    try:
+                        r = campaigns_mod.resolve(cfg, want)
+                    except SystemExit as e:
+                        return self._send(json.dumps({'error': str(e)}).encode(),
+                                          'application/json')
+                    return self._send(json.dumps(r, default=str).encode(),
+                                      'application/json')
+                return self._send(json.dumps(
+                    {'campaigns': sorted(data.keys()),
+                     'detail': 'add ?name=<campaign> for its resolved members'},
+                    default=str).encode(), 'application/json')
+            if u.path == '/api/provision':
+                # (3) Is this tool ALREADY on the machine, and if not, what would
+                # installing it run? Never installs: a GET that changes a cluster
+                # is a trap, and the steps are returned so a human can read them
+                # BEFORE anything executes. unsafe_steps is reported alongside,
+                # because "what it would run" is only useful next to "what about
+                # that is dangerous".
+                key = (q.get('key') or [''])[0]
+                machine = (q.get('machine') or ['aurora'])[0]
+                if not key:
+                    return self._send(json.dumps(
+                        {'error': 'key is required',
+                         'hint': 'try /api/provision?key=git:github.com/owner/repo'
+                                 '&machine=aurora'}).encode(), 'application/json')
+                card = store.by_key(cfg).get(key)
+                if not card:
+                    return self._send(json.dumps(
+                        {'error': f'no card for {key}'}).encode(),
+                        'application/json')
+                plat = (card.get('platforms') or {}).get(machine) or {}
+                v = plat.get('verified_on')
+                tier = v.get('tier') if isinstance(v, dict) else None
+                iv = plat.get('interpreter_verified') or {}
+                try:
+                    built = install_mod.build_script(card, machine=machine)
+                    steps = built.get('steps') if isinstance(built, dict) else None
+                except Exception as e:  # a card may carry no recipe at all
+                    built, steps = {'error': f'{type(e).__name__}: {e}'}, None
+                unsafe = install_mod.unsafe_steps(steps or []) if steps else []
+                return self._send(json.dumps({
+                    'key': key, 'machine': machine,
+                    'already_installed': {
+                        'interpreter_recorded': iv.get('python') or '',
+                        'import_verified': iv.get('imports') or '',
+                        'checked_on': iv.get('checked_on') or '',
+                        'meaning': ('An interpreter recorded here means something '
+                                    'imported this tool on this machine. It does '
+                                    'NOT mean the tool still works today.'),
+                    },
+                    'verification': {'tier': tier,
+                                     'blocked': plat.get('blocked') or ''},
+                    'would_run': steps,
+                    'unsafe_steps': unsafe,
+                    'this_endpoint_installs_nothing': True,
+                }, default=str).encode(), 'application/json')
             if u.path == '/api/drills':
                 # Transparency surface for the tag-team loop: which skills a weak
                 # model was asked to use, what it claimed, and what a reader
