@@ -10,11 +10,33 @@ configurable by env or config. On Aurora the EL cluster did not get there inside
 attempt, each non-empty) but only as the clients were giving up, so every launch
 failed with "0 of N client agents could be launched".
 
-A verification server does not need an inference cluster. It needs run_code,
-inspect_filesystem, run_batch and register_tool, and all four are registered in
-direct mode too, where CampaignPool replaces ClusterPool and nothing waits on a
-checkpoint. Row count becomes pool_size rather than nodes*tiles, which is correct
-for probe rows.
+WHAT THIS CANNOT DO: run a loam campaign. An earlier version of this docstring
+claimed run_batch "is registered in direct mode too". That was wrong, and a live
+tools/list disproved it. mcp_server.py builds its tool list as
+
+    # run_batch needs EL; the other tools are also useful in direct mode.
+    tools = [run_code, write_files, inspect_filesystem, batch_status,
+             register_tool, list_tools, list_batches, pool_status]
+    if cluster:
+        tools.append(run_batch)
+
+so direct mode serves 8 tools and never run_batch -- correctly, because
+hpc_agent.run_batch submits through self._client.submit_batch on the EL pool,
+which direct mode has no client for. But loam's client-side gate,
+execution.py MCP_FULL, requires run_batch UNCONDITIONALLY, so
+check_mcp_tools() raises "missing required tools: run_batch" against any
+direct-mode server. launcher.py retries that check every ~0.5s until
+startup_timeout, treating a PERMANENT condition as a transient one: with
+startup_timeout 36000 it spun for 90 minutes over 20,000+ POST /mcp 200 OK
+and never reached Campaign.run(), which is why the campaign showed 0 rounds.
+
+So this file is useful for probing a pool by hand (run_code on a pinned tile,
+inspect_filesystem, register_tool), and it is NOT a campaign server. Point
+`server_script` at loam's own scripts/mcp_server.py for a campaign: that entry
+point sets cluster=True and reads HPC_NNODES, which loam already exports.
+
+Row count becomes pool_size rather than nodes*tiles, which is correct for probe
+rows.
 
 This wraps loam rather than patching it, so loam stays upstream-clean.
 
@@ -31,10 +53,19 @@ import sys
 
 # loam's scripts dir must be importable; worker_init also puts it on PYTHONPATH
 # remotely, but this entry point runs locally.
-_LOAM_SCRIPTS = os.environ.get(
-    'LOAM_HPC_SCRIPTS',
-    '/Users/architvasan/Desktop/Code/loam_developing/loam/skills/hpc-deployment/scripts',
-)
+def _default_scripts_dir() -> str:
+    """Derive the dir from the installed loam package rather than hardcoding it.
+
+    This used to be an absolute path under one developer's home directory,
+    which both broke every other checkout and published that layout in a
+    public repository.
+    """
+    import loam
+    return str(pathlib.Path(loam.__file__).resolve().parent.parent
+               / 'skills' / 'hpc-deployment' / 'scripts')
+
+
+_LOAM_SCRIPTS = os.environ.get('LOAM_HPC_SCRIPTS') or _default_scripts_dir()
 if _LOAM_SCRIPTS not in sys.path:
     sys.path.insert(0, _LOAM_SCRIPTS)
 
