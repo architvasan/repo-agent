@@ -65,8 +65,52 @@ def add(cfg, name: str, destination: str, description: str = '',
 
 
 def _verified_machines(card: dict) -> list[str]:
-    return sorted(m for m, p in (card.get('platforms') or {}).items()
-                  if (p or {}).get('verified_on'))
+    """Machines where this tool is proven AND not recorded as failing.
+
+    `blocked` used to be ignored here, so a card carrying BOTH a verified_on
+    stamp and a block counted as verified and shipped in a verified-only pack.
+    That is the exact failure this module exists to prevent, and it is not
+    hypothetical: a tool whose block read "FALSE PASS HAZARD: `import mdgen`
+    EXITS 0 BUT IMPORTS NOTHING" was emitted into a pack of proven tools,
+    because an older environment probe had left a tier-2 stamp behind.
+
+    A block is strictly newer information than the stamp it contradicts -- it is
+    written when someone looks again and finds the tool does not work -- so the
+    block wins. Clearing a stale stamp is a separate, deliberate act; silently
+    treating a blocked tool as proven is never right.
+    """
+    out = []
+    for m, p in (card.get('platforms') or {}).items():
+        p = p or {}
+        if not p.get('verified_on'):
+            continue
+        if p.get('blocked'):
+            continue
+        out.append(m)
+    return sorted(out)
+
+
+def blocked_but_stamped(card: dict) -> list[dict]:
+    """Platforms claiming BOTH a run and a block: a contradiction worth surfacing.
+
+    Reported rather than silently resolved, because a human should see that a
+    card disagrees with itself and decide which half is wrong.
+    """
+    rows = []
+    for m, p in (card.get('platforms') or {}).items():
+        p = p or {}
+        if p.get('verified_on') and p.get('blocked'):
+            v = p['verified_on']
+            rows.append({
+                'machine': m,
+                'tier': v.get('tier') if isinstance(v, dict) else None,
+                'blocked': str(p['blocked'])[:200],
+                'treated_as': 'NOT verified -- the block wins',
+                'to_resolve': ('either clear the block (the tool works now) or '
+                               'clear the stamp (it never did); leaving both is '
+                               'what let a blocked tool ship as proven'),
+            })
+    return rows
 
 
 def resolve(cfg, name: str, corpus: list[dict] | None = None) -> dict:
@@ -98,6 +142,21 @@ def resolve(cfg, name: str, corpus: list[dict] | None = None) -> dict:
 def _held_back_entry(card: dict) -> dict:
     """Why a tool was withheld, and what a human must supply to fix it."""
     aurora = ((card.get('platforms') or {}).get('aurora') or {})
+    contradiction = blocked_but_stamped(card)
+    if contradiction:
+        # Say so loudly. This card claims both a successful run and a failure,
+        # and before the filter was fixed the stamp won and the tool shipped as
+        # proven. A reader needs to know the card disagrees with itself.
+        why = ('CARD CONTRADICTS ITSELF: it records both a verified run and a '
+               'block. Treated as NOT verified -- the block is newer '
+               'information than the stamp it contradicts.')
+        fix = ('resolve it: clear `blocked` if the tool works now, or clear the '
+               'stale `verified_on` if it never did. Leaving both set is what '
+               'let a blocked tool ship in a verified-only pack.')
+        return {'key': card.get('key'), 'name': card.get('name'),
+                'why_held_back': why, 'to_include_it': fix,
+                'blocked': (aurora.get('blocked') or '')[:300] or None,
+                'contradiction': contradiction}
     if aurora.get('blocked'):
         why = 'install is known to fail here'
         fix = ('read `blocked` on the card, correct the recipe, then '
