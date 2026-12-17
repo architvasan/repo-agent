@@ -27,3 +27,8 @@ __pycache__/
 *.py[cod]
 .DS_Store
 campaigns.json
+
+# Campaign and server logs: they record allocation paths, PBS job ids and
+# node names, and this repository is public.
+campaign-logs/
+server-logs/
